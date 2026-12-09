@@ -1,28 +1,72 @@
-/** Keys owned by rfd-fyi that contain user settings. */
+import { normalizeTrackedDealList, TRACKED_DEALS_STORAGE_KEY } from "./composables/useTrackedDeals.js";
+import { UI_PREFS_STORAGE_KEY } from "./preferences.js";
+
+/**
+ * Keys owned by the app that contain user settings, exported as raw strings.
+ * The tracker list is exported separately as `trackedDeals`, and the personal
+ * sync token (`barfd-sync-token`) is deliberately absent: a backup file is
+ * something people share, and the token grants write access to their KV data.
+ */
 export const SETTINGS_STORAGE_KEYS = [
   "sortMethod",
   "theme",
-  "rfd-fyi-ui",
+  UI_PREFS_STORAGE_KEY,
   "rfd-seen-deals",
 ];
 
-const EXPORT_VERSION = 1;
+/** Version 2 added `trackedDeals`; version 1 files still import. */
+export const EXPORT_VERSION = 2;
+const SUPPORTED_VERSIONS = new Set([1, 2]);
+
+/** Drops any token-like field from the UI blob before it leaves the browser. */
+function stripSecrets(key, value) {
+  if (key !== UI_PREFS_STORAGE_KEY) return value;
+  try {
+    const parsed = JSON.parse(value);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return value;
+    delete parsed.syncToken;
+    return JSON.stringify(parsed);
+  } catch {
+    return value;
+  }
+}
+
+function readTrackedDeals(storage) {
+  try {
+    const raw = storage.getItem(TRACKED_DEALS_STORAGE_KEY);
+    return raw ? normalizeTrackedDealList(JSON.parse(raw)) : [];
+  } catch {
+    return [];
+  }
+}
 
 /**
- * Serializes every rfd-fyi localStorage setting into a portable JSON document.
+ * Serializes every app localStorage setting, plus tracked deals, into a
+ * portable JSON document. Never includes the sync token.
  */
 export function exportLocalStorageSettings(storage = localStorage) {
   const settings = {};
   for (const key of SETTINGS_STORAGE_KEYS) {
     const value = storage.getItem(key);
-    if (value != null) settings[key] = value;
+    if (value != null) settings[key] = stripSecrets(key, value);
   }
-  return JSON.stringify({ version: EXPORT_VERSION, settings }, null, 2);
+  return JSON.stringify(
+    { version: EXPORT_VERSION, settings, trackedDeals: readTrackedDeals(storage) },
+    null,
+    2,
+  );
 }
 
 /**
  * Restores an export produced by exportLocalStorageSettings.
- * Missing keys are removed, so importing is an exact replacement of app settings.
+ * Missing setting keys are removed, so importing is an exact replacement of
+ * app settings. A version 2 file also replaces the tracked deal list; a
+ * version 1 file predates the tracker and leaves it untouched. The sync token
+ * is never read from or written by an import.
+ *
+ * Returns true on success, false (with storage unchanged) on an invalid file.
+ * After a successful import, call `reloadTrackedDeals()` to refresh the
+ * in-memory tracker list.
  */
 export function importLocalStorageSettings(contents, storage = localStorage) {
   let parsed;
@@ -36,7 +80,7 @@ export function importLocalStorageSettings(contents, storage = localStorage) {
     !parsed ||
     typeof parsed !== "object" ||
     Array.isArray(parsed) ||
-    parsed.version !== EXPORT_VERSION ||
+    !SUPPORTED_VERSIONS.has(parsed.version) ||
     !parsed.settings ||
     typeof parsed.settings !== "object" ||
     Array.isArray(parsed.settings)
@@ -49,10 +93,24 @@ export function importLocalStorageSettings(contents, storage = localStorage) {
     if (value != null && typeof value !== "string") return false;
   }
 
+  let trackedDeals = null;
+  if (parsed.version >= 2 && parsed.trackedDeals != null) {
+    if (!Array.isArray(parsed.trackedDeals)) return false;
+    trackedDeals = normalizeTrackedDealList(parsed.trackedDeals);
+  }
+
   for (const key of SETTINGS_STORAGE_KEYS) {
     const value = parsed.settings[key];
     if (value == null) storage.removeItem(key);
-    else storage.setItem(key, value);
+    else storage.setItem(key, stripSecrets(key, value));
+  }
+
+  if (parsed.version >= 2) {
+    if (trackedDeals && trackedDeals.length) {
+      storage.setItem(TRACKED_DEALS_STORAGE_KEY, JSON.stringify(trackedDeals));
+    } else {
+      storage.removeItem(TRACKED_DEALS_STORAGE_KEY);
+    }
   }
   return true;
 }

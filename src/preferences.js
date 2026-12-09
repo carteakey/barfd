@@ -7,7 +7,21 @@ export const DEFAULT_UI_PREFERENCES = {
   hideSeen: false,
   hideBadDeals: false,
   hiddenMerchants: [],
+  layoutWidth: "fluid",
+  columns: { expires: true, tags: true, votes: true },
+  showMcpInHeader: false,
+  syncToken: "",
 };
+
+/**
+ * The personal sync token lives under its own key so it is never part of the
+ * `rfd-fyi-ui` blob — and therefore never part of an exported settings backup.
+ */
+export const SYNC_TOKEN_STORAGE_KEY = "barfd-sync-token";
+
+export const LAYOUT_WIDTHS = ["compact", "wide", "fluid"];
+
+export const OPTIONAL_COLUMN_KEYS = ["expires", "tags", "votes"];
 
 export const SORT_METHOD_KEYS = [
   "title",
@@ -46,18 +60,56 @@ function normalizeFromPartial(partial) {
       }
     }
   }
-  return { sortMethod, theme, hideSeen, hideBadDeals, hiddenMerchants };
+  const layoutWidth = LAYOUT_WIDTHS.includes(p.layoutWidth)
+    ? p.layoutWidth
+    : DEFAULT_UI_PREFERENCES.layoutWidth;
+  const columns = {};
+  for (const key of OPTIONAL_COLUMN_KEYS) {
+    const value = p.columns && typeof p.columns === "object" ? p.columns[key] : undefined;
+    columns[key] = typeof value === "boolean" ? value : DEFAULT_UI_PREFERENCES.columns[key];
+  }
+  const showMcpInHeader = typeof p.showMcpInHeader === "boolean"
+    ? p.showMcpInHeader
+    : DEFAULT_UI_PREFERENCES.showMcpInHeader;
+  const syncToken = typeof p.syncToken === "string" ? p.syncToken.trim() : "";
+  return {
+    sortMethod,
+    theme,
+    hideSeen,
+    hideBadDeals,
+    hiddenMerchants,
+    layoutWidth,
+    columns,
+    showMcpInHeader,
+    syncToken,
+  };
+}
+
+export function loadSyncToken(storage = localStorage) {
+  try {
+    return (storage.getItem(SYNC_TOKEN_STORAGE_KEY) || "").trim();
+  } catch {
+    return "";
+  }
+}
+
+/** Stores the token, or removes the key when it is empty. */
+export function persistSyncToken(token, storage = localStorage) {
+  const value = typeof token === "string" ? token.trim() : "";
+  if (value) storage.setItem(SYNC_TOKEN_STORAGE_KEY, value);
+  else storage.removeItem(SYNC_TOKEN_STORAGE_KEY);
 }
 
 function readLegacy(storage) {
   return normalizeFromPartial({
     sortMethod: storage.getItem("sortMethod"),
     theme: storage.getItem("theme"),
+    syncToken: loadSyncToken(storage),
   });
 }
 
 /**
- * Reads theme / sort preferences from localStorage.
+ * Reads UI preferences from localStorage. `syncToken` is read from its own key.
  * Tries the JSON blob first; on missing/invalid JSON uses legacy string keys, then defaults.
  */
 export function loadUiPreferences(storage = localStorage) {
@@ -71,15 +123,21 @@ export function loadUiPreferences(storage = localStorage) {
     if (parsed == null || typeof parsed !== "object" || Array.isArray(parsed)) {
       return legacy;
     }
-    return normalizeFromPartial({ ...legacy, ...parsed });
+    // The token always comes from its own key, even if an old blob carried one.
+    return normalizeFromPartial({ ...legacy, ...parsed, syncToken: legacy.syncToken });
   } catch {
     return legacy;
   }
 }
 
+/**
+ * Writes UI preferences. `syncToken` is written to its own key, and only when
+ * the caller passes one, so `persistUiPreferences({ theme })` leaves it alone.
+ */
 export function persistUiPreferences(prefs, storage = localStorage) {
-  const normalized = normalizeFromPartial(prefs);
+  const { syncToken, ...normalized } = normalizeFromPartial(prefs);
   storage.setItem("sortMethod", normalized.sortMethod);
   storage.setItem("theme", normalized.theme);
   storage.setItem(UI_PREFS_STORAGE_KEY, JSON.stringify(normalized));
+  if (prefs && typeof prefs.syncToken === "string") persistSyncToken(syncToken, storage);
 }

@@ -2,10 +2,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   DEFAULT_UI_PREFERENCES,
+  SYNC_TOKEN_STORAGE_KEY,
   UI_PREFS_STORAGE_KEY,
+  loadSyncToken,
   loadUiPreferences,
+  persistSyncToken,
   persistUiPreferences,
 } from "./preferences.js";
+
+const NEW_DEFAULTS = {
+  layoutWidth: "fluid",
+  columns: { expires: true, tags: true, votes: true },
+  showMcpInHeader: false,
+};
 
 function createMemoryStorage() {
   const data = Object.create(null);
@@ -49,6 +58,7 @@ describe("loadUiPreferences / persistUiPreferences", () => {
       hideSeen: false,
       hideBadDeals: false,
       hiddenMerchants: [],
+      ...NEW_DEFAULTS,
     });
   });
 
@@ -64,6 +74,8 @@ describe("loadUiPreferences / persistUiPreferences", () => {
       hideSeen: false,
       hideBadDeals: false,
       hiddenMerchants: [],
+      ...NEW_DEFAULTS,
+      syncToken: "",
     });
   });
 
@@ -82,6 +94,8 @@ describe("loadUiPreferences / persistUiPreferences", () => {
       hideSeen: false,
       hideBadDeals: false,
       hiddenMerchants: [],
+      ...NEW_DEFAULTS,
+      syncToken: "",
     });
   });
 
@@ -143,11 +157,78 @@ describe("loadUiPreferences / persistUiPreferences", () => {
       hideSeen: true,
       hideBadDeals: true,
       hiddenMerchants: ["Amazon"],
+      ...NEW_DEFAULTS,
+      syncToken: "",
     });
   });
 
   it("treats non-boolean hideBadDeals in storage as false", () => {
     memory.setItem(UI_PREFS_STORAGE_KEY, JSON.stringify({ sortMethod: "score", theme: "auto", hideBadDeals: "yes" }));
     expect(loadUiPreferences().hideBadDeals).toBe(false);
+  });
+
+  it("defaults the new layout, column, and MCP preferences for older blobs", () => {
+    memory.setItem(UI_PREFS_STORAGE_KEY, JSON.stringify({ sortMethod: "views", theme: "dark" }));
+    expect(loadUiPreferences()).toMatchObject({ sortMethod: "views", theme: "dark", ...NEW_DEFAULTS });
+  });
+
+  it("persists and restores layout width, columns, and the MCP header shortcut", () => {
+    persistUiPreferences({
+      ...DEFAULT_UI_PREFERENCES,
+      layoutWidth: "compact",
+      columns: { expires: false, tags: true, votes: false },
+      showMcpInHeader: true,
+    });
+
+    expect(loadUiPreferences()).toMatchObject({
+      layoutWidth: "compact",
+      columns: { expires: false, tags: true, votes: false },
+      showMcpInHeader: true,
+    });
+  });
+
+  it("substitutes defaults for invalid layout, column, and MCP values", () => {
+    memory.setItem(UI_PREFS_STORAGE_KEY, JSON.stringify({
+      layoutWidth: "huge",
+      columns: { expires: "no", tags: false, extra: true },
+      showMcpInHeader: 1,
+    }));
+
+    const prefs = loadUiPreferences();
+    expect(prefs.layoutWidth).toBe("fluid");
+    expect(prefs.columns).toEqual({ expires: true, tags: false, votes: true });
+    expect(prefs.showMcpInHeader).toBe(false);
+  });
+
+  it("treats a non-object columns value as all defaults", () => {
+    memory.setItem(UI_PREFS_STORAGE_KEY, JSON.stringify({ columns: ["expires"] }));
+    expect(loadUiPreferences().columns).toEqual(NEW_DEFAULTS.columns);
+  });
+
+  it("stores the sync token under its own key and never in the preferences blob", () => {
+    persistUiPreferences({ ...DEFAULT_UI_PREFERENCES, syncToken: "  secret-token " });
+
+    expect(memory.getItem(SYNC_TOKEN_STORAGE_KEY)).toBe("secret-token");
+    expect(memory.getItem(UI_PREFS_STORAGE_KEY)).not.toContain("secret-token");
+    expect(JSON.parse(memory.getItem(UI_PREFS_STORAGE_KEY))).not.toHaveProperty("syncToken");
+    expect(loadUiPreferences().syncToken).toBe("secret-token");
+  });
+
+  it("leaves the stored token alone when the caller passes no syncToken", () => {
+    persistSyncToken("keep-me");
+    persistUiPreferences({ sortMethod: "title", theme: "dark" });
+    expect(loadSyncToken()).toBe("keep-me");
+  });
+
+  it("clears the token when an empty one is persisted", () => {
+    persistSyncToken("abc");
+    persistUiPreferences({ ...loadUiPreferences(), syncToken: "" });
+    expect(memory.getItem(SYNC_TOKEN_STORAGE_KEY)).toBeNull();
+    expect(loadSyncToken()).toBe("");
+  });
+
+  it("ignores a token smuggled into the preferences blob", () => {
+    memory.setItem(UI_PREFS_STORAGE_KEY, JSON.stringify({ syncToken: "from-blob" }));
+    expect(loadUiPreferences().syncToken).toBe("");
   });
 });
