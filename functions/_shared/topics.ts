@@ -21,6 +21,10 @@ export interface Env {
   RFD_BASE_URL?: string;
   RFD_REFRESH_PAGE_COUNT?: string;
   REDIRECTS_URL?: string;
+  /** `/mcp` is on unless this is "false" or "0". */
+  MCP_ENABLED?: string;
+  /** Bearer secret that unlocks personal MCP tools and `/api/tracker`. */
+  MCP_AUTH_TOKEN?: string;
 }
 
 interface TopicsResponse {
