@@ -1,7 +1,7 @@
 {
-  "name": "rfd-fyi",
-  "short_name": "rfd-fyi",
-  "description": "An alternative frontend for hot deals",
+  "name": "barfd",
+  "short_name": "barfd",
+  "description": "Better Alternative RFD — fast hot deals, follow-up tracker, and MCP",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#dddddd",

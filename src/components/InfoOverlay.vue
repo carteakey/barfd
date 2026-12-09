@@ -1,20 +1,51 @@
 <template>
   <div class="info-overlay" v-if="visible" @click.self="closeOverlay">
-    <div class="info-panel">
-        <strong>Source: </strong>
-        <a href="https://github.com/davegallant/rfd-fyi" target="_blank" rel="noopener noreferrer">
-          https://github.com/davegallant/rfd-fyi
-        </a>
+    <div class="info-panel" role="dialog" aria-modal="true" aria-labelledby="info-overlay-title">
+      <h2 id="info-overlay-title" class="brand">barfd</h2>
+      <p class="tagline">Better Alternative RFD</p>
+      <p class="credit">
+        Forked from
+        <a href="https://github.com/davegallant/rfd-fyi" target="_blank" rel="noopener noreferrer">davegallant/rfd-fyi</a>.
+        Deals and threads come from RedFlagDeals.
+      </p>
       <p class="version">{{ version }}</p>
       <h3>Keyboard Shortcuts</h3>
       <table class="shortcuts-table">
         <tbody>
           <tr>
-            <td><strong>r</strong></td>
+            <td><kbd>/</kbd></td>
+            <td>Filter deals (<code>#tag</code> filters by tag)</td>
+          </tr>
+          <tr>
+            <td><kbd>j</kbd> / <kbd>k</kbd></td>
+            <td>Select next / previous deal</td>
+          </tr>
+          <tr>
+            <td><kbd>o</kbd></td>
+            <td>Open the selected deal</td>
+          </tr>
+          <tr>
+            <td><kbd>t</kbd></td>
+            <td>Track the selected deal for follow-up</td>
+          </tr>
+          <tr>
+            <td><kbd>a</kbd></td>
+            <td>Archive or restore the selected deal</td>
+          </tr>
+          <tr>
+            <td><kbd>b</kbd></td>
+            <td>Open the follow-up tracker</td>
+          </tr>
+          <tr>
+            <td><kbd>?</kbd></td>
+            <td>Show this help</td>
+          </tr>
+          <tr>
+            <td><kbd>r</kbd></td>
             <td>Refresh deals</td>
           </tr>
           <tr>
-            <td><strong>s</strong></td>
+            <td><kbd>s</kbd></td>
             <td>Cycle sort method</td>
           </tr>
           <tr>
@@ -24,26 +55,6 @@
           <tr>
             <td><strong>Status</strong></td>
             <td>Fresh ≤24h · Active ≤7d · Aging ≤30d · Stale &gt;30d</td>
-          </tr>
-          <tr>
-            <td><strong>Archive icon</strong></td>
-            <td>Hide or restore an individual deal</td>
-          </tr>
-          <tr>
-            <td><strong>t</strong></td>
-            <td>Toggle theme</td>
-          </tr>
-          <tr>
-            <td><strong>h</strong></td>
-            <td>Toggle hide seen deals</td>
-          </tr>
-          <tr>
-            <td><strong>m</strong></td>
-            <td>Mark all visible deals seen</td>
-          </tr>
-          <tr>
-            <td><strong>/</strong></td>
-            <td>Filter deals</td>
           </tr>
         </tbody>
       </table>
@@ -96,8 +107,10 @@ export default {
   color: var(--text-primary);
   border-radius: 8px;
   padding: 20px;
-  max-width: 400px;
+  max-width: 420px;
   width: 90%;
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
   box-shadow: 0 4px 24px var(--shadow-medium);
   border: 1px solid var(--border-color-light);
   text-align: center;
@@ -105,6 +118,38 @@ export default {
 
 .info-panel h2 {
   margin-top: 0;
+}
+
+.brand {
+  margin: 0;
+  font-size: 22px;
+  letter-spacing: -0.01em;
+}
+
+.tagline {
+  margin: 2px 0 10px;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.credit {
+  margin: 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.shortcuts-table kbd {
+  display: inline-block;
+  min-width: 1.4em;
+  padding: 1px 5px;
+  border: 1px solid var(--border-color-light);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  background: var(--bg-input);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  text-align: center;
 }
 
 .version {
@@ -133,7 +178,7 @@ export default {
   padding: 8px;
   text-align: left;
   vertical-align: middle;
-  padding-left: 40px;
+  padding-left: clamp(8px, 6vw, 40px);
   padding-right: 20px;
 }
 

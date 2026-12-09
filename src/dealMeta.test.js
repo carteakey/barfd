@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { formatDealAge, getFreshnessStatus } from "./dealMeta.js";
+import { formatDealAge, formatDealExpiry, getFreshnessStatus, getVoteBreakdown } from "./dealMeta.js";
 
 const NOW = Date.parse("2026-08-11T12:00:00Z");
 
@@ -36,5 +36,87 @@ describe("getFreshnessStatus", () => {
       icon: "help_outline",
       description: "No activity timestamp available",
     });
+  });
+});
+
+// Local wall-clock time, so date-only expiries (end of local day) test the same in any TZ.
+const LOCAL_NOON = new Date(2026, 7, 11, 12, 0, 0).getTime();
+
+describe("formatDealExpiry", () => {
+  it("returns null for missing or invalid expiries", () => {
+    expect(formatDealExpiry(undefined, LOCAL_NOON)).toBeNull();
+    expect(formatDealExpiry("", LOCAL_NOON)).toBeNull();
+    expect(formatDealExpiry("not-a-date", LOCAL_NOON)).toBeNull();
+    expect(formatDealExpiry("2026-02-30", LOCAL_NOON)).toBeNull();
+  });
+
+  it("marks past expiries as expired", () => {
+    expect(formatDealExpiry("2026-08-10", LOCAL_NOON)).toMatchObject({ label: "Expired", urgency: "expired" });
+    expect(formatDealExpiry("2026-08-10", LOCAL_NOON).title).toBe("Expired Mon, Aug 10, 2026");
+    const anHourAgo = new Date(LOCAL_NOON - 60 * 60 * 1000).toISOString();
+    expect(formatDealExpiry(anHourAgo, LOCAL_NOON).urgency).toBe("expired");
+  });
+
+  it("treats a date-only expiry as valid through the end of that day", () => {
+    expect(formatDealExpiry("2026-08-11", LOCAL_NOON)).toEqual({
+      label: "Today",
+      urgency: "urgent",
+      title: "Expires Tue, Aug 11, 2026",
+    });
+    const lateEvening = new Date(2026, 7, 11, 23, 59).getTime();
+    expect(formatDealExpiry("2026-08-11", lateEvening).label).toBe("Today");
+  });
+
+  it("labels timestamps under 24h away in hours", () => {
+    const inFiveHours = new Date(LOCAL_NOON + 4.5 * 60 * 60 * 1000).toISOString();
+    expect(formatDealExpiry(inFiveHours, LOCAL_NOON)).toMatchObject({ label: "<5h", urgency: "urgent" });
+    const inMinutes = new Date(LOCAL_NOON + 10 * 60 * 1000).toISOString();
+    expect(formatDealExpiry(inMinutes, LOCAL_NOON).label).toBe("<1h");
+  });
+
+  it("labels one to three days out as soon", () => {
+    expect(formatDealExpiry("2026-08-12", LOCAL_NOON)).toMatchObject({ label: "in 1d", urgency: "soon" });
+    expect(formatDealExpiry("2026-08-14", LOCAL_NOON)).toMatchObject({ label: "in 3d", urgency: "soon" });
+    const inTwoDays = new Date(LOCAL_NOON + 50 * 60 * 60 * 1000).toISOString();
+    expect(formatDealExpiry(inTwoDays, LOCAL_NOON)).toMatchObject({ label: "in 2d", urgency: "soon" });
+  });
+
+  it("shows the date for expiries more than three days out", () => {
+    expect(formatDealExpiry("2026-08-15", LOCAL_NOON)).toMatchObject({ label: "Aug 15", urgency: "normal" });
+    expect(formatDealExpiry("2026-12-31", LOCAL_NOON)).toEqual({
+      label: "Dec 31",
+      urgency: "normal",
+      title: "Expires Thu, Dec 31, 2026",
+    });
+  });
+});
+
+describe("getVoteBreakdown", () => {
+  it("summarizes up and down votes", () => {
+    expect(getVoteBreakdown({ Votes: { total_up: 410, total_down: 8 } })).toEqual({
+      up: 410,
+      down: 8,
+      total: 418,
+      ratio: 98,
+      label: "↑410 ↓8",
+      isControversial: false,
+    });
+  });
+
+  it("falls back to legacy lowercase votes", () => {
+    expect(getVoteBreakdown({ votes: { total_up: 3, total_down: 1 } })).toMatchObject({ up: 3, down: 1, ratio: 75 });
+  });
+
+  it("flags controversial deals only with enough votes", () => {
+    expect(getVoteBreakdown({ Votes: { total_up: 6, total_down: 4 } }).isControversial).toBe(true);
+    expect(getVoteBreakdown({ Votes: { total_up: 7, total_down: 3 } }).isControversial).toBe(false);
+    expect(getVoteBreakdown({ Votes: { total_up: 2, total_down: 7 } }).isControversial).toBe(false);
+  });
+
+  it("handles missing or malformed votes", () => {
+    const empty = { up: 0, down: 0, total: 0, ratio: null, label: "—", isControversial: false };
+    expect(getVoteBreakdown({})).toEqual(empty);
+    expect(getVoteBreakdown(undefined)).toEqual(empty);
+    expect(getVoteBreakdown({ Votes: { total_up: "x", total_down: -2 } })).toEqual(empty);
   });
 });

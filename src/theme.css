@@ -45,6 +45,19 @@
   --mark-bg: rgba(255, 193, 7, 0.3);
   --shadow-light: rgba(0, 0, 0, 0.05);
   --shadow-medium: rgba(0, 0, 0, 0.1);
+  /* Calm "on" state for toolbar toggles; red/amber are reserved for warnings. */
+  --control-active-bg: color-mix(in srgb, var(--text-primary) 9%, var(--bg-input));
+  --control-active-border: color-mix(in srgb, var(--text-primary) 28%, var(--border-color-light));
+  --tracked: #0b6bcb;
+  --tracked-subtle: color-mix(in srgb, var(--tracked) 14%, transparent);
+  --warning: #a35a00;
+  --warning-subtle: color-mix(in srgb, var(--warning) 14%, transparent);
+  --danger: #b42318;
+  --danger-subtle: color-mix(in srgb, var(--danger) 14%, transparent);
+  --expiry-urgent: var(--danger);
+  --expiry-soon: var(--warning);
+  --expiry-expired: var(--text-secondary);
+  --selected-row: color-mix(in srgb, var(--tracked) 10%, var(--bg-secondary));
 }
 
 /* Dark theme via media query */
@@ -76,6 +89,18 @@
     --mark-bg: rgba(255, 193, 7, 0.4);
     --shadow-light: rgba(255, 255, 255, 0.1);
     --shadow-medium: rgba(0, 0, 0, 0.35);
+    --control-active-bg: color-mix(in srgb, var(--text-primary) 12%, var(--bg-input));
+    --control-active-border: color-mix(in srgb, var(--text-primary) 30%, var(--border-color-light));
+    --tracked: #69b6f2;
+    --tracked-subtle: color-mix(in srgb, var(--tracked) 18%, transparent);
+    --warning: #ffbd66;
+    --warning-subtle: color-mix(in srgb, var(--warning) 16%, transparent);
+    --danger: #ff7a7a;
+    --danger-subtle: color-mix(in srgb, var(--danger) 16%, transparent);
+    --expiry-urgent: var(--danger);
+    --expiry-soon: var(--warning);
+    --expiry-expired: var(--text-secondary);
+    --selected-row: color-mix(in srgb, var(--tracked) 14%, var(--bg-secondary));
   }
 }
 
@@ -108,6 +133,18 @@ html.dark-theme {
   --mark-bg: rgba(255, 193, 7, 0.4);
   --shadow-light: rgba(255, 255, 255, 0.1);
   --shadow-medium: rgba(0, 0, 0, 0.35);
+  --control-active-bg: color-mix(in srgb, var(--text-primary) 12%, var(--bg-input));
+  --control-active-border: color-mix(in srgb, var(--text-primary) 30%, var(--border-color-light));
+  --tracked: #69b6f2;
+  --tracked-subtle: color-mix(in srgb, var(--tracked) 18%, transparent);
+  --warning: #ffbd66;
+  --warning-subtle: color-mix(in srgb, var(--warning) 16%, transparent);
+  --danger: #ff7a7a;
+  --danger-subtle: color-mix(in srgb, var(--danger) 16%, transparent);
+  --expiry-urgent: var(--danger);
+  --expiry-soon: var(--warning);
+  --expiry-expired: var(--text-secondary);
+  --selected-row: color-mix(in srgb, var(--tracked) 14%, var(--bg-secondary));
 }
 
 /* Explicit light theme */
@@ -133,6 +170,31 @@ html.light-theme {
   --mark-bg: rgba(255, 193, 7, 0.3);
   --shadow-light: rgba(0, 0, 0, 0.05);
   --shadow-medium: rgba(0, 0, 0, 0.1);
+  /* Calm "on" state for toolbar toggles; red/amber are reserved for warnings. */
+  --control-active-bg: color-mix(in srgb, var(--text-primary) 9%, var(--bg-input));
+  --control-active-border: color-mix(in srgb, var(--text-primary) 28%, var(--border-color-light));
+  --tracked: #0b6bcb;
+  --tracked-subtle: color-mix(in srgb, var(--tracked) 14%, transparent);
+  --warning: #a35a00;
+  --warning-subtle: color-mix(in srgb, var(--warning) 14%, transparent);
+  --danger: #b42318;
+  --danger-subtle: color-mix(in srgb, var(--danger) 14%, transparent);
+  --expiry-urgent: var(--danger);
+  --expiry-soon: var(--warning);
+  --expiry-expired: var(--text-secondary);
+  --selected-row: color-mix(in srgb, var(--tracked) 10%, var(--bg-secondary));
+}
+
+/* Touch targets: compact on fine pointers, 44px on touch screens. */
+:root {
+  --target-size: 32px;
+  --header-offset: 96px;
+}
+
+@media (pointer: coarse) {
+  :root {
+    --target-size: 44px;
+  }
 }
 
 /* ============================================
@@ -146,9 +208,13 @@ html {
   -ms-text-size-adjust: 100%;
   background-color: var(--bg-primary);
   color: var(--text-primary);
+  /* Keep anchored/focused rows clear of the sticky header. Never clip the page
+     horizontally here: overflow-x on html/body breaks position: sticky. */
+  scroll-padding-top: var(--header-offset);
 }
 
 body {
+  overflow-wrap: break-word;
   max-width: 100%;
   background-color: var(--bg-primary);
   color: var(--text-primary);
@@ -166,17 +232,37 @@ a:visited {
   color: var(--link-color);
 }
 
+a,
+code,
+kbd {
+  overflow-wrap: anywhere;
+}
+
 /* ============================================
    Layout
    ============================================ */
 
-.container {
-  max-width: 1200px;
+/* Layout widths: fluid (default) uses wide screens, wide and compact cap it. */
+.container,
+.container.layout-fluid {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 1850px;
   margin: 0 auto;
-  padding: 16px;
+  padding-block: 0 16px;
+  padding-inline: clamp(12px, 2vw, 28px);
   background-color: var(--bg-primary);
   color: var(--text-primary);
   min-height: 100vh;
+  min-height: 100dvh;
+}
+
+.container.layout-wide {
+  max-width: 1560px;
+}
+
+.container.layout-compact {
+  max-width: 1200px;
 }
 
 .header {
@@ -184,19 +270,70 @@ a:visited {
   top: 0;
   z-index: 100;
   background-color: var(--bg-primary);
-  padding: 12px 0;
-  margin-bottom: 8px;
+  padding: calc(12px + env(safe-area-inset-top, 0px)) env(safe-area-inset-right, 0px) 8px env(safe-area-inset-left, 0px);
+  margin-bottom: 4px;
+  border-bottom: 1px solid color-mix(in srgb, var(--border-color-light) 60%, transparent);
 }
 
 .header-controls {
   display: flex;
   gap: 12px;
   align-items: center;
+  min-width: 0;
+}
+
+/* Status line under the controls: "418 deals · Updated 6m ago", tag chips, sort. */
+.feed-status-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  min-height: 22px;
+  margin-top: 6px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.feed-status-bar__summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.feed-status-bar__sort {
+  margin-left: auto;
+  min-height: var(--target-size);
+  padding: 2px 6px;
+  border: 1px solid var(--border-color-light);
+  border-radius: 4px;
+  background-color: var(--bg-input);
+  color: var(--text-primary);
+  font: inherit;
+}
+
+.feed-status--fresh {
+  color: var(--text-secondary);
+}
+
+.feed-status--stale {
+  color: var(--warning);
+  font-weight: 600;
+}
+
+.feed-status--error {
+  color: var(--danger);
+  font-weight: 600;
 }
 
 @media (max-width: 768px) {
   .header-controls {
     gap: 8px;
+  }
+
+  .header {
+    padding-top: calc(8px + env(safe-area-inset-top, 0px));
   }
 }
 
@@ -437,6 +574,51 @@ a:visited {
   transform: scale(0.95);
 }
 
+/* Toggled-on toolbar state (hide seen, hide archived): a quiet tint, not an alarm. */
+.icon-button.active {
+  position: relative;
+  background-color: var(--control-active-bg);
+  border-color: var(--control-active-border);
+  color: var(--text-primary);
+}
+
+.icon-button.active .material-symbols-outlined {
+  color: var(--text-primary);
+}
+
+/* Count pill on header buttons, e.g. due follow-ups on the Tracker button. */
+.header-badge {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border: 2px solid var(--bg-primary);
+  border-radius: 999px;
+  background-color: var(--text-secondary);
+  color: var(--bg-primary);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+.header-badge.badge-due,
+.badge-due {
+  background-color: var(--danger);
+  color: #fff;
+}
+
+.icon-button:has(.header-badge) {
+  position: relative;
+}
+
 /* Legacy class names for compatibility */
 .sort-toggle,
 .theme-toggle {
@@ -483,7 +665,7 @@ a:visited {
 
 .deal-table {
   width: 100%;
-  min-width: 1050px;
+  min-width: 760px;
   border-collapse: collapse;
   table-layout: fixed;
   color: var(--text-primary);
@@ -498,7 +680,10 @@ a:visited {
 .deal-table__col-date { width: 112px; }
 .deal-table__col-status { width: 80px; }
 .deal-table__col-age { width: 64px; }
-.deal-table__col-links { width: 92px; }
+.deal-table__col-links { width: 124px; }
+.deal-table__col-expires { width: 82px; }
+.deal-table__col-tags { width: 130px; }
+.deal-table__col-votes { width: 88px; }
 
 .deal-table th {
   position: sticky;
@@ -538,6 +723,22 @@ a:visited {
 
 .deal-row:hover {
   background-color: var(--bg-input-focus);
+}
+
+/* Keyboard (j/k) selection. Inset shadow, so row height never shifts. */
+.deal-row--selected,
+.deal-row--selected:nth-child(even),
+.deal-row--selected:hover {
+  background-color: var(--selected-row);
+}
+
+.deal-row--selected > td:first-child {
+  box-shadow: inset 3px 0 0 var(--tracked);
+}
+
+.deal-row:focus-visible {
+  outline: 2px solid var(--tracked);
+  outline-offset: -2px;
 }
 
 .deal-row--hot .score-bubble.positive {
@@ -580,6 +781,137 @@ a:visited {
 .deal-table__links {
   text-align: center;
   white-space: nowrap;
+}
+
+/* Fixed 4-slot action grid: [Thread] [Offer | placeholder] [Track] [Archive].
+   Render an empty .table-icon-slot when there is no offer URL so every icon
+   lines up down the column. */
+.deal-table__links-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 24px);
+  gap: 4px;
+  justify-content: end;
+  align-items: center;
+}
+
+.deal-table__links-grid > * {
+  width: 24px;
+  height: 24px;
+}
+
+.table-icon-slot {
+  display: block;
+}
+
+/* Expiry column */
+.deal-table__expires {
+  font-size: 11px;
+  white-space: nowrap;
+  color: var(--text-secondary);
+}
+
+.deal-table__expires--urgent,
+.expiry-pill--urgent {
+  color: var(--expiry-urgent);
+  font-weight: 700;
+}
+
+.deal-table__expires--soon,
+.expiry-pill--soon {
+  color: var(--expiry-soon);
+  font-weight: 600;
+}
+
+.deal-table__expires--expired,
+.expiry-pill--expired {
+  color: var(--expiry-expired);
+  text-decoration: line-through;
+}
+
+/* Tags column */
+.deal-table__tags {
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.deal-table__tags .tag-pill + .tag-pill {
+  margin-left: 3px;
+}
+
+.tag-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 1px 6px;
+  overflow: hidden;
+  border: 1px solid var(--border-color-light);
+  border-radius: 999px;
+  background-color: var(--bg-input);
+  color: var(--text-secondary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.5;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+.tag-pill:hover,
+.tag-pill:focus-visible {
+  border-color: var(--border-color-hover);
+  color: var(--text-primary);
+  outline: none;
+}
+
+.tag-pill.active {
+  border-color: var(--control-active-border);
+  background-color: var(--control-active-bg);
+  color: var(--text-primary);
+}
+
+/* Votes column */
+.deal-table__votes {
+  color: var(--text-secondary);
+  font-size: 11px;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.deal-table__votes--controversial,
+.votes--controversial {
+  color: var(--warning);
+  font-weight: 600;
+}
+
+/* Progressive columns: drop the least important ones as the viewport narrows,
+   so the table never needs to scroll sideways on a laptop. Each class goes on
+   the <col>, the <th>, and every <td> of that column. */
+@media (max-width: 1639.98px) {
+  .deal-table:not(.deal-table--pin-votes) .col-votes {
+    display: none;
+  }
+}
+
+@media (max-width: 1399.98px) {
+  .deal-table:not(.deal-table--pin-tags) .col-tags {
+    display: none;
+  }
+}
+
+@media (max-width: 1279.98px) {
+  .deal-table:not(.deal-table--pin-expires) .col-expires {
+    display: none;
+  }
+}
+
+@media (max-width: 1119.98px) {
+  .deal-table .col-posted,
+  .deal-table .col-views,
+  .deal-table .col-age {
+    display: none;
+  }
 }
 
 .deal-table__muted {
@@ -715,6 +1047,17 @@ a:visited {
   color: var(--accent);
 }
 
+.table-action-button--tracked,
+.table-action-button--tracked:hover {
+  border-radius: 4px;
+  background-color: var(--tracked-subtle);
+  color: var(--tracked);
+}
+
+.table-action-button--tracked .material-symbols-outlined {
+  font-variation-settings: "FILL" 1;
+}
+
 .score-bubble {
   display: inline-flex;
   align-items: center;
@@ -760,10 +1103,6 @@ mark {
    ============================================ */
 
 @media (max-width: 768px) {
-  .container {
-    padding: 10px;
-  }
-
   .search-input {
     max-width: 100%;
   }
@@ -777,6 +1116,139 @@ mark {
     padding-left: 5px;
     padding-right: 5px;
   }
+}
+
+/* ============================================
+   Mobile Deal Cards (<= 768px)
+   ============================================ */
+
+.mobile-deals-list {
+  display: none;
+}
+
+@media (max-width: 768px) {
+  /* Swap the table for cards once App renders the card list. */
+  .list-view:has(.mobile-deals-list) .table-scroll {
+    display: none;
+  }
+
+  .mobile-deals-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+    margin: 0;
+    padding: 0 env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+    list-style: none;
+  }
+}
+
+.deal-card {
+  box-sizing: border-box;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border-color-light);
+  border-radius: 6px;
+  background-color: var(--bg-secondary);
+}
+
+.deal-card.deal-row--selected {
+  box-shadow: inset 3px 0 0 var(--tracked);
+}
+
+.deal-card--archived,
+.deal-card.deal-row--archived {
+  opacity: 0.6;
+}
+
+.deal-card__top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+  font-size: 11px;
+}
+
+.deal-card__top .deal-table__dealer-button {
+  min-width: 0;
+  max-width: 45%;
+}
+
+.deal-card__actions {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+}
+
+.deal-card__actions .table-icon-link,
+.deal-card__actions .table-action-button {
+  width: var(--target-size);
+  height: var(--target-size);
+}
+
+.deal-card__actions .material-symbols-outlined {
+  font-size: 18px;
+}
+
+.expiry-pill,
+.freshness-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background-color: var(--bg-input);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.deal-card__title {
+  display: -webkit-box;
+  margin: 6px 0 0;
+  overflow: hidden;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+}
+
+.deal-card__title a,
+.deal-card__title .deal-title {
+  font-size: inherit;
+}
+
+.deal-card__tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.deal-card__tags .tag-pill {
+  min-height: 22px;
+}
+
+.deal-card__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 6px;
+  margin-top: 5px;
+  color: var(--text-meta);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.deal-card__meta > * + *::before {
+  content: "·";
+  margin-right: 6px;
 }
 
 .sr-only {

@@ -45,3 +45,85 @@ export function getFreshnessStatus(dateString, now = Date.now()) {
 
   return FRESHNESS_LEVELS.find((level) => hours <= level.maxHours);
 }
+
+const DAY_MS = 24 * HOUR_MS;
+const DATE_ONLY = /^(\d{4})-(\d{2})-(\d{2})$/;
+const MONTH_DAY = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" });
+const FULL_DATE = new Intl.DateTimeFormat("en-US", { weekday: "short", month: "short", day: "numeric", year: "numeric" });
+
+function startOfLocalDay(time) {
+  const date = new Date(time);
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+}
+
+/**
+ * Parses an offer expiry. RFD publishes date-only values (`YYYY-MM-DD`) that mean
+ * "valid through that day", so those expire at the end of the local day; full
+ * timestamps expire at that instant.
+ */
+function parseExpiry(expiresAt) {
+  if (typeof expiresAt !== "string" || !expiresAt.trim()) return null;
+  const dateOnly = expiresAt.trim().match(DATE_ONLY);
+  if (dateOnly) {
+    const [, year, month, day] = dateOnly.map(Number);
+    const date = new Date(year, month - 1, day);
+    if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) return null;
+    return { day: date.getTime(), end: new Date(year, month - 1, day + 1).getTime(), dateOnly: true };
+  }
+  const end = Date.parse(expiresAt);
+  if (!Number.isFinite(end)) return null;
+  return { day: startOfLocalDay(end), end, dateOnly: false };
+}
+
+/**
+ * Formats an offer expiry (`topic.Offer?.expires_at`) as a compact label with an
+ * urgency bucket for styling. Returns null when the value is missing or invalid.
+ */
+export function formatDealExpiry(expiresAt, now = Date.now()) {
+  const expiry = parseExpiry(expiresAt);
+  if (!expiry) return null;
+
+  const dateLabel = FULL_DATE.format(new Date(expiry.day));
+  const remaining = expiry.end - now;
+  if (remaining <= 0) {
+    return { label: "Expired", urgency: "expired", title: `Expired ${dateLabel}` };
+  }
+
+  const title = `Expires ${dateLabel}`;
+  const calendarDays = Math.round((expiry.day - startOfLocalDay(now)) / DAY_MS);
+
+  if (remaining < DAY_MS) {
+    // A date-only expiry under 24h away is always today (it ends at local midnight).
+    if (expiry.dateOnly) return { label: "Today", urgency: "urgent", title };
+    return { label: `<${Math.max(1, Math.ceil(remaining / HOUR_MS))}h`, urgency: "urgent", title };
+  }
+
+  const days = expiry.dateOnly ? calendarDays : Math.floor(remaining / DAY_MS);
+  if (days <= 3) {
+    return { label: `in ${days}d`, urgency: "soon", title };
+  }
+  return { label: MONTH_DAY.format(new Date(expiry.day)), urgency: "normal", title };
+}
+
+function voteCount(value) {
+  const count = Number(value);
+  return Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+}
+
+/** Summarizes up/down votes from `topic.Votes` (or legacy `topic.votes`). */
+export function getVoteBreakdown(topic) {
+  const votes = topic?.Votes || topic?.votes || {};
+  const up = voteCount(votes.total_up);
+  const down = voteCount(votes.total_down);
+  const total = up + down;
+  const ratio = total > 0 ? Math.round((up / total) * 100) : null;
+
+  return {
+    up,
+    down,
+    total,
+    ratio,
+    label: total > 0 ? `↑${up} ↓${down}` : "—",
+    isControversial: total >= 10 && ratio < 70,
+  };
+}
