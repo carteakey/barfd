@@ -40,6 +40,8 @@ const MAX_FILTER_LENGTH = 200;
 export interface ToolContext {
   env: Env;
   now: Date;
+  /** Whether the caller passed a valid bearer token; gates regex filters. */
+  authenticated: boolean;
 }
 
 // --- Search ------------------------------------------------------------------
@@ -61,16 +63,35 @@ export function freshnessOf(topic: Topic, now: Date): FreshnessKey | "unknown" {
 }
 
 const REGEX_LITERAL = /^\/(.+)\/([gimsuy]*)$/;
+/** Regex filters longer than this are matched literally. */
+export const MAX_REGEX_LENGTH = 64;
+/**
+ * A group containing a quantifier that is itself quantified, such as `(a+)+`
+ * or `(.*.*)*`: the shape behind catastrophic backtracking. A heuristic, not
+ * a proof of safety, which is why regexes are also limited to authenticated
+ * callers.
+ */
+const NESTED_QUANTIFIER = /\([^)]*[*+}][^)]*\)\s*[*+{?]/;
+
+export function isUnsafeRegex(pattern: string): boolean {
+  return pattern.length > MAX_REGEX_LENGTH || NESTED_QUANTIFIER.test(pattern);
+}
 
 /**
  * `/pattern/flags` is a regex, anything else a case-insensitive substring,
  * as in `src/filterTopics.js`. An invalid regex falls back to a literal match.
+ *
+ * Regexes run only when `allowRegex` is set and the pattern passes
+ * `isUnsafeRegex`; otherwise the whole term is matched literally. Running an
+ * anonymous caller's regex over every cached title would let one request pin
+ * the isolate with catastrophic backtracking, and the self-hosted
+ * `wrangler pages dev` deployment has no CPU limit to stop it.
  */
-export function matchesFilter(searchText: string, rawFilter: string): boolean {
+export function matchesFilter(searchText: string, rawFilter: string, allowRegex = false): boolean {
   const filter = rawFilter.trim();
   if (!filter) return true;
-  const literal = filter.match(REGEX_LITERAL);
-  if (literal) {
+  const literal = allowRegex ? filter.match(REGEX_LITERAL) : null;
+  if (literal && !isUnsafeRegex(literal[1])) {
     try {
       // Drop g/y: they make test() stateful across topics.
       return new RegExp(literal[1], literal[2].replace(/[gy]/g, "")).test(searchText);
@@ -110,6 +131,7 @@ export function searchTopics(
   params: DealSearchParams,
   limit: number,
   now: Date,
+  { allowRegex = false }: { allowRegex?: boolean } = {},
 ): Topic[] {
   const filters = [params.query, ...(params.filters ?? [])].filter((filter): filter is string => Boolean(filter?.trim()));
   const dealer = params.dealer?.trim().toLowerCase();
@@ -123,7 +145,7 @@ export function searchTopics(
     if (params.freshness && freshnessOf(topic, now) !== params.freshness) return false;
     if (tag && !topicTags(topic, enrichment).some((candidate) => candidate.toLowerCase() === tag)) return false;
     const searchText = `${topic.title} [${topic.Offer?.dealer_name ?? ""}]`;
-    return filters.every((filter) => matchesFilter(searchText, filter));
+    return filters.every((filter) => matchesFilter(searchText, filter, allowRegex));
   });
 
   return [...matched].sort(SORTERS[params.sort] ?? SORTERS.score).slice(0, limit);
@@ -188,14 +210,14 @@ function formatTrackedDeal(item: TrackedDeal, today: string): string {
 const searchProperties: Record<string, PropertySchema> = {
   query: {
     type: "string",
-    description: "Text or /regular expression/flags matched against deal titles and retailer names",
+    description: "Text matched against deal titles and retailer names. With a valid bearer token, /regular expression/flags is honoured too (at most 64 characters, no nested quantifiers); otherwise it is matched literally.",
     default: "",
     maxLength: MAX_FILTER_LENGTH,
   },
   filters: {
     type: "array",
     items: { type: "string" },
-    description: "Additional text or /regex/ filters; every filter must match, like the frontend's filter chips",
+    description: "Additional filters, same syntax as query; every filter must match, like the frontend's filter chips",
   },
   dealer: { type: "string", description: "Retailer name filter (case-insensitive substring)", maxLength: MAX_FILTER_LENGTH },
   tag: { type: "string", description: "Category tag from /enrichment.json, such as computing or groceries (leading # optional)" },
@@ -260,6 +282,16 @@ function searchParams(args: Record<string, unknown>): DealSearchParams {
   return params;
 }
 
+function isHttpUrl(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  try {
+    const { protocol } = new URL(value);
+    return protocol === "https:" || protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
 function findTopic(topics: Topic[], topicId: unknown): Topic | undefined {
   const id = String(topicId).trim();
   return topics.find((topic) => String(topic.topic_id) === id);
@@ -276,10 +308,10 @@ export const PUBLIC_TOOLS: ToolDefinition<ToolContext>[] = [
       ...searchProperties,
       limit: { type: "integer", minimum: 1, maximum: 100, default: 20, description: "Maximum results (1-100, default 20)" },
     }),
-    async handler(args, { env, now }) {
+    async handler(args, { env, now, authenticated }) {
       const params = searchParams(args);
       const [topics, enrichment] = await Promise.all([readTopics(env), readEnrichment(env)]);
-      const deals = searchTopics(topics, enrichment, params, args.limit as number, now);
+      const deals = searchTopics(topics, enrichment, params, args.limit as number, now, { allowRegex: authenticated });
       if (deals.length === 0) return textResult(`No RFD deals found for ${describeSearch(params)}.`);
       return textResult(`Found ${deals.length} RFD deal(s) for ${describeSearch(params)}:\n\n${
         deals.map((deal, index) => formatDeal(deal, enrichment, index)).join("\n\n")}`);
@@ -441,7 +473,8 @@ export const PERSONAL_TOOLS: ToolDefinition<ToolContext>[] = [
       const updated = new Map<string, SavedMonitor>();
       const sections: string[] = [];
       for (const monitor of targets) {
-        const matches = searchTopics(topics, enrichment, monitor.params, MONITOR_MATCH_LIMIT, now);
+        // Personal tool, so the caller is authenticated.
+        const matches = searchTopics(topics, enrichment, monitor.params, MONITOR_MATCH_LIMIT, now, { allowRegex: true });
         const fresh = unseenTopicIds(monitor, matches.map((topic) => String(topic.topic_id)));
         updated.set(monitor.id, markSeen(monitor, fresh, now));
         if (fresh.length === 0) {
@@ -507,7 +540,9 @@ export const PERSONAL_TOOLS: ToolDefinition<ToolContext>[] = [
           input.title ??= topic.title;
           input.dealer ??= topic.Offer?.dealer_name;
           input.thread_url ??= threadUrl(topic);
-          input.offer_url ??= topic.Offer?.url;
+          // Cached offer URLs are not validated on refresh; skip one that
+          // would fail validation rather than reject a call that never sent it.
+          if (input.offer_url === undefined && isHttpUrl(topic.Offer?.url)) input.offer_url = topic.Offer?.url;
         } else if (input.title === undefined) {
           return textResult(`RFD deal ${JSON.stringify(String(args.topic_id))} is not cached; pass a title to track it anyway.`, true);
         }

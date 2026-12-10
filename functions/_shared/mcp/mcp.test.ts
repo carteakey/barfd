@@ -11,7 +11,7 @@ import {
   validateArguments,
   type ObjectSchema,
 } from "./protocol";
-import { ALL_TOOLS, PERSONAL_TOOLS, PUBLIC_TOOLS, freshnessOf, matchesFilter, searchTopics } from "./tools";
+import { ALL_TOOLS, PERSONAL_TOOLS, PUBLIC_TOOLS, freshnessOf, isUnsafeRegex, matchesFilter, searchTopics } from "./tools";
 
 const TOKEN = "s3cret-token";
 const NOW = new Date("2026-12-09T12:00:00Z");
@@ -394,9 +394,9 @@ describe("public tools", () => {
   });
 
   it("search_deals filters by text, regex, dealer, tag, freshness and score", async () => {
-    const { env } = makeEnv();
+    const { env } = makeEnv({ MCP_AUTH_TOKEN: TOKEN });
     const ids = async (args: Record<string, unknown>) =>
-      [...textOf(await callTool(env, "search_deals", args)).matchAll(/ID: (\d+)/g)].map((match) => Number(match[1]));
+      [...textOf(await callTool(env, "search_deals", args, TOKEN)).matchAll(/ID: (\d+)/g)].map((match) => Number(match[1]));
 
     expect(await ids({ query: "ssd" })).toEqual([101, 102]);
     expect(await ids({ query: "/^crucial/i" })).toEqual([102]);
@@ -411,6 +411,31 @@ describe("public tools", () => {
     expect(await ids({ min_score: 5, max_score: 12 })).toEqual([102, 103]);
     expect(await ids({ sort: "title" })).toEqual([104, 103, 102, 101]);
     expect(await ids({ limit: 2 })).toEqual([101, 102]);
+  });
+
+  it("search_deals matches /regex/ literally for unauthenticated callers", async () => {
+    const titled = [...TOPICS, topic({ topic_id: 200, title: "Literal /^crucial/i in a title" })];
+    for (const env of [makeEnv({}, { "topics.json": titled }).env, makeEnv({ MCP_AUTH_TOKEN: TOKEN }, { "topics.json": titled }).env]) {
+      for (const token of [undefined, "wrong"]) {
+        const text = textOf(await callTool(env, "search_deals", { query: "/^crucial/i" }, token));
+        expect(text).toContain("ID: 200");
+        expect(text).not.toContain("ID: 102");
+      }
+    }
+  });
+
+  it("search_deals never runs a catastrophic-backtracking pattern", async () => {
+    // Against V8 this pattern does not finish on a 28-character title in 60s.
+    const evil = "/(.*.*)*X/i";
+    const titles = Array.from({ length: 1000 }, (_, index) =>
+      topic({ topic_id: 1000 + index, title: `aaaaaaaaaaaaaaaaaaaaaaaaaaaa deal ${index}` }));
+    for (const token of [undefined, TOKEN]) {
+      const { env } = makeEnv({ MCP_AUTH_TOKEN: TOKEN }, { "topics.json": titles });
+      const started = performance.now();
+      const body = await callTool(env, "search_deals", { query: evil, filters: ["/(a+)+$/"] }, token);
+      expect(performance.now() - started).toBeLessThan(1000);
+      expect(textOf(body)).toContain("No RFD deals found");
+    }
   });
 
   it("search_deals reports no results", async () => {
@@ -582,6 +607,16 @@ describe("tracker tools", () => {
     expect(item.id).toEqual(expect.any(String));
   });
 
+  it("track_deal skips a cached offer URL that would fail validation", async () => {
+    const topics = [topic({ topic_id: 300, title: "Odd offer", Offer: { dealer_name: "X", url: "javascript:alert(1)" } })];
+    const { env, kv } = makeEnv({ MCP_AUTH_TOKEN: TOKEN }, { "topics.json": topics });
+    const body = await callTool(env, "track_deal", { topic_id: 300, follow_up_at: "2027-01-01" }, TOKEN);
+    expect(body.result.isError).toBeUndefined();
+    const [item] = JSON.parse(kv.store.get(TRACKER_KEY)!) as TrackedDeal[];
+    expect(item).not.toHaveProperty("offer_url");
+    expect(item.title).toBe("Odd offer");
+  });
+
   it("track_deal keeps explicit fields over hydrated ones", async () => {
     const { env, kv } = makeEnv({ MCP_AUTH_TOKEN: TOKEN });
     await callTool(env, "track_deal", { topic_id: "101", title: "My rebate", follow_up_at: "2027-01-15" }, TOKEN);
@@ -666,15 +701,39 @@ describe("tracker tools", () => {
 
 describe("helpers", () => {
   it("matchesFilter handles substrings, regexes, stateful flags and invalid regexes", () => {
-    expect(matchesFilter("Samsung SSD [Amazon]", "ssd")).toBe(true);
-    expect(matchesFilter("Samsung SSD [Amazon]", "/^samsung/i")).toBe(true);
-    expect(matchesFilter("Samsung SSD [Amazon]", "/^ssd/")).toBe(false);
+    expect(matchesFilter("Samsung SSD [Amazon]", "ssd", true)).toBe(true);
+    expect(matchesFilter("Samsung SSD [Amazon]", "/^samsung/i", true)).toBe(true);
+    expect(matchesFilter("Samsung SSD [Amazon]", "/^ssd/", true)).toBe(false);
     // The g flag must not make consecutive tests alternate.
-    expect(matchesFilter("ssd", "/ssd/g")).toBe(true);
-    expect(matchesFilter("ssd", "/ssd/g")).toBe(true);
+    expect(matchesFilter("ssd", "/ssd/g", true)).toBe(true);
+    expect(matchesFilter("ssd", "/ssd/g", true)).toBe(true);
     // An invalid regex falls back to a literal match on the whole term.
-    expect(matchesFilter("odd /(cad/ title", "/(cad/")).toBe(true);
-    expect(matchesFilter("anything", "  ")).toBe(true);
+    expect(matchesFilter("odd /(cad/ title", "/(cad/", true)).toBe(true);
+    expect(matchesFilter("anything", "  ", true)).toBe(true);
+  });
+
+  it("matchesFilter is literal unless regexes are allowed, and for unsafe patterns", () => {
+    expect(matchesFilter("Samsung SSD", "/^samsung/i")).toBe(false);
+    expect(matchesFilter("see /^samsung/i here", "/^samsung/i")).toBe(true);
+    expect(matchesFilter("aaaa", "/(a+)+$/", true)).toBe(false);
+    expect(matchesFilter("x (a+)+$ y", "/(a+)+$/", true)).toBe(false);
+    expect(matchesFilter("x /(a+)+$/ y", "/(a+)+$/", true)).toBe(true);
+  });
+
+  it.each([
+    ["(.*.*)*X", true],
+    ["(a+)+$", true],
+    // Overlapping alternation is not caught: the heuristic is a backstop, and
+    // regexes are limited to authenticated callers for that reason.
+    ["(a|aa)*b", false],
+    ["(\\w+\\s?){2,}", true],
+    ["(ab*)?c", true],
+    ["^samsung", false],
+    ["ssd|nvme", false],
+    ["(990|980) pro", false],
+    ["a".repeat(65), true],
+  ])("isUnsafeRegex(%j) is %s", (pattern, unsafe) => {
+    expect(isUnsafeRegex(pattern)).toBe(unsafe);
   });
 
   it("freshnessOf falls back to post_time and reports unknown timestamps", () => {

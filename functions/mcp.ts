@@ -76,10 +76,11 @@ export async function onRequestPost({ request, env }: Context): Promise<Response
     return json(parseErrorResponse(), 400);
   }
 
+  const authenticated = await isBearerAuthorized(request, env.MCP_AUTH_TOKEN);
   const response = await dispatchPayload(payload, {
     tools: ALL_TOOLS,
-    authenticated: await isBearerAuthorized(request, env.MCP_AUTH_TOKEN),
-    toolContext: { env, now: new Date() },
+    authenticated,
+    toolContext: { env, now: new Date(), authenticated },
   });
 
   // Only notifications (e.g. notifications/initialized): accepted, no body.
