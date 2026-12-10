@@ -242,6 +242,10 @@ export default {
       return this.prefs.columns;
     },
 
+    showTagsColumn() {
+      return Boolean(this.columns.tags) && this.taggedTopics.some((t) => Array.isArray(t.tags) && t.tags.length > 0);
+    },
+
     feedUpdatedAt() {
       const time = Date.parse(this.health?.completed_at || "");
       return Number.isFinite(time) ? time : null;
@@ -1171,7 +1175,7 @@ export default {
                   <col class="deal-table__col-score" />
                   <col class="deal-table__col-title" />
                   <col class="deal-table__col-dealer" />
-                  <col v-if="columns.tags" class="deal-table__col-tags col-tags" />
+                  <col v-if="showTagsColumn" class="deal-table__col-tags col-tags" />
                   <col v-if="columns.votes" class="deal-table__col-votes col-votes" />
                   <col class="deal-table__col-number" />
                   <col class="deal-table__col-number col-views" />
@@ -1199,7 +1203,7 @@ export default {
                         Dealer <span class="table-sort-indicator">{{ sortIndicator('dealer') }}</span>
                       </button>
                     </th>
-                    <th v-if="columns.tags" scope="col" class="col-tags" title="AI-generated categories; click one to filter">Tags</th>
+                    <th v-if="showTagsColumn" scope="col" class="col-tags" title="AI-generated categories; click one to filter">Tags</th>
                     <th v-if="columns.votes" scope="col" class="deal-table__number col-votes" title="Up and down votes">Votes</th>
                     <th scope="col" class="deal-table__number" :aria-sort="sortAriaSort('replies')">
                       <button type="button" class="table-sort-button" :class="{ active: sortMethod === 'replies' }" title="Sort by replies" @click="setSortMethod('replies')">
@@ -1273,7 +1277,7 @@ export default {
                       ></button>
                       <span v-else class="deal-table__muted">—</span>
                     </td>
-                    <td v-if="columns.tags" class="deal-table__tags col-tags">
+                    <td v-if="showTagsColumn" class="deal-table__tags col-tags">
                       <button
                         v-for="tag in visibleTags(topic.tags)"
                         :key="tag"
