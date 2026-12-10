@@ -13,6 +13,10 @@ services:
       RFD_BASE_URL: "${RFD_BASE_URL:-https://forums.redflagdeals.com}"
       RFD_REFRESH_PAGE_COUNT: "${RFD_REFRESH_PAGE_COUNT:-25}"
       REDIRECTS_URL: "${REDIRECTS_URL:-https://raw.githubusercontent.com/davegallant/rfd-redirect-stripper/main/redirects.json}"
+      # Native /mcp endpoint. Public read-only tools are on unless MCP_ENABLED is
+      # "false" or "0"; MCP_AUTH_TOKEN unlocks personal tools and tracker sync.
+      MCP_ENABLED: "${MCP_ENABLED:-true}"
+      MCP_AUTH_TOKEN: "${MCP_AUTH_TOKEN:-}"
     volumes:
       - rfd-state:/var/lib/rfd
 

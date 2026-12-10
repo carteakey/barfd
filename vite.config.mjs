@@ -10,6 +10,8 @@ import { resolve } from "node:path";
 
 const version = readFileSync("VERSION", "utf-8").trim();
 
+const apiProxyTarget = process.env.VITE_API_PROXY_TARGET || process.env.VITE_API_ORIGIN || "http://127.0.0.1:8788";
+
 const UMAMI_PLACEHOLDER = "<!-- __UMAMI_SCRIPT__ -->";
 
 function escapeAttribute(value) {
@@ -75,12 +77,15 @@ export default defineConfig({
   },
   server: {
     port: 3000,
-    proxy: {
-      "/topics.json": process.env.VITE_API_ORIGIN || "https://rfd-fyi.pages.dev",
-      "/enrichment.json": process.env.VITE_API_ORIGIN || "https://rfd-fyi.pages.dev",
-      "/health.json": process.env.VITE_API_ORIGIN || "https://rfd-fyi.pages.dev",
-      "/html": process.env.VITE_API_ORIGIN || "https://rfd-fyi.pages.dev",
-    },
+    // API routes go to `npm run pages:dev` (Wrangler, :8788) by default, so
+    // `npm run serve` gets hot reload with real Functions, /mcp and /api/tracker.
+    // VITE_API_ORIGIN is the older name for the same setting.
+    proxy: Object.fromEntries(
+      ["/mcp", "/api", "/topics.json", "/enrichment.json", "/health.json", "/html"].map((path) => [
+        path,
+        { target: apiProxyTarget, changeOrigin: true },
+      ]),
+    ),
   },
   build: {
     target: "esnext",

@@ -1,8 +1,92 @@
-# rfd-fyi
+# barfd — Better Alternative RFD
 
-This repository provides a simple, less-distracting frontend for Hot Deals posted on https://forums.redflagdeals.com.
+**barfd** is a fast, less-distracting frontend for Hot Deals posted on <https://forums.redflagdeals.com>, with a built-in deal follow-up tracker and a native [Model Context Protocol](https://modelcontextprotocol.io) endpoint.
 
-The frontend is a Vite/Vue 3 app. Cloudflare Pages serves the static output, Pages Functions serve `/topics.json`, `/enrichment.json`, `/html`, `/health.json`, `/admin/refresh`, and `/admin/enrich` from Cloudflare KV, and a scheduled Cloudflare Worker refreshes cached topics to avoid excessive requests to RedFlagDeals itself.
+It is a fork of [`davegallant/rfd-fyi`](https://github.com/davegallant/rfd-fyi), and the standalone MCP server that used to live in `carteakey/rfd-mcp` has been merged into this repository as the `/mcp` Pages Function.
+
+The frontend is a Vite/Vue 3 app. Cloudflare Pages serves the static output, Pages Functions serve `/topics.json`, `/enrichment.json`, `/html`, `/health.json`, `/mcp`, `/api/tracker`, `/admin/refresh`, and `/admin/enrich` from Cloudflare KV, and a scheduled Cloudflare Worker refreshes cached topics to avoid excessive requests to RedFlagDeals itself.
+
+## Features
+
+### Deal table and mobile cards
+
+- **Desktop:** a dense, sortable table that fills wide screens (fluid by default; *wide* and *compact* widths in Settings). Optional `Expires`, `Tags` and `Votes` columns, plus a `Track` action in the links column, appear progressively as the window gets wider and drop out as it narrows, so the table never scrolls sideways on a laptop.
+- **Mobile (≤768px):** each deal is a card with score, retailer, freshness and expiry, a wrapping title, tags, and compact stats, with no horizontal scrolling down to 320px.
+- **Keyboard:** `/` filter, `j`/`k` move the selection, `o` open, `t` track, `a` archive, `b` tracker, `?` help.
+
+### Deal follow-up tracker
+
+Track deals you are waiting on — cashback, sign-up bonuses, bill credits, rebates, gift-card bonuses, trials to cancel, price matches — with an expected value, a follow-up date and a deadline. The Tracker button shows a badge when follow-ups are due.
+
+- **Local by default:** the list lives in your browser's `localStorage` (`barfd-tracked-deals-v1`) and works with no server configuration.
+- **Optional sync:** when the server has `MCP_AUTH_TOKEN` set, paste the same token into Settings and the list is merged with `/api/tracker` in KV, so it follows you across devices and is visible to the MCP tracker tools.
+- **Calendar export:** download any follow-up as an `.ics` event.
+
+### Native MCP endpoint (`/mcp`)
+
+barfd speaks MCP over **Streamable HTTP** at `/mcp` (JSON-RPC over `POST`; `GET /mcp` returns discovery metadata). It reads the same cached topics and tags as the web app, so it never calls RedFlagDeals itself.
+
+| Tools | Access | Purpose |
+| --- | --- | --- |
+| `search_deals`, `get_deal`, `list_top_dealers`, `deal_stats` | Public, read-only | Search and inspect current deals, filter by text, retailer, tag, freshness and score |
+| `monitor_search`, `check_monitors`, `list_monitors`, `delete_monitor` | Bearer token | Saved searches you can re-check for new matches |
+| `track_deal`, `list_tracked_deals`, `update_tracked_deal`, `delete_tracked_deal` | Bearer token | Read and edit the follow-up tracker |
+
+Personal tools are only listed, and only run, for requests carrying `Authorization: Bearer <MCP_AUTH_TOKEN>`; without a token they stay hidden. Regex search (`/pattern/flags`) is likewise limited to authenticated callers — others get a literal match. Settings → MCP in the app generates these snippets for your own origin and token.
+
+**Claude Code**
+
+```sh
+claude mcp add --transport http barfd https://<your-domain>/mcp
+# with personal tools:
+claude mcp add --transport http barfd https://<your-domain>/mcp \
+  --header "Authorization: Bearer $MCP_AUTH_TOKEN"
+```
+
+**Antigravity** (`mcp_config.json`)
+
+```json
+{
+  "mcpServers": {
+    "barfd": {
+      "serverUrl": "https://<your-domain>/mcp",
+      "headers": { "Authorization": "Bearer <MCP_AUTH_TOKEN>" }
+    }
+  }
+}
+```
+
+**Cursor** (`~/.cursor/mcp.json` or `.cursor/mcp.json`)
+
+```json
+{
+  "mcpServers": {
+    "barfd": {
+      "url": "https://<your-domain>/mcp",
+      "headers": { "Authorization": "Bearer <MCP_AUTH_TOKEN>" }
+    }
+  }
+}
+```
+
+Drop the `headers` entry to use only the public tools.
+
+### Optional configuration
+
+| Variable | Where | Effect |
+| --- | --- | --- |
+| `MCP_ENABLED` | Pages binding / Compose env | `/mcp` is on unless this is `false` or `0`. Compose defaults it to `true`. |
+| `MCP_AUTH_TOKEN` | Pages secret / Compose env | Unlocks the personal MCP tools and `/api/tracker` sync. Unset, both are off (`/api/tracker` answers `501`). |
+| `VITE_UMAMI_URL` | Build time | Umami script URL, e.g. `https://umami.example.com/script.js`. |
+| `VITE_UMAMI_WEBSITE_ID` | Build time | Umami website ID. Analytics are injected only when **both** Umami variables are set; the build then adds that origin to the CSP in `dist/_headers`. |
+
+On Cloudflare Pages, set the token as a secret:
+
+```sh
+npx wrangler pages secret put MCP_AUTH_TOKEN --project-name rfd-fyi
+```
+
+Use a long random value (for example `openssl rand -hex 32`); it is the only credential guarding your tracker and monitors.
 
 ## Architecture
 
@@ -13,11 +97,15 @@ flowchart TD
   Browser -->|GET /enrichment.json| EnrichFn[Pages Function: /enrichment.json]
   Browser -->|GET /html| HtmlFn[Pages Function: /html]
   Browser -->|GET /health.json| HealthFn[Pages Function: /health.json]
+  Browser -->|GET/PUT /api/tracker<br/>bearer token| TrackerFn[Pages Function: /api/tracker]
+  McpClient[MCP client] -->|POST /mcp| McpFn[Pages Function: /mcp]
 
   TopicsFn -->|read topics.json| KV[(Cloudflare KV: TOPICS_KV)]
   EnrichFn -->|read enrichment.json| KV
   HtmlFn -->|read topics.json + enrichment.json| KV
   HealthFn -->|read refresh-status.json| KV
+  TrackerFn -->|read/write tracker| KV
+  McpFn -->|read topics + enrichment<br/>read/write monitors + tracker| KV
 
   Enricher[Enricher<br/>tools/enricher + LiteLLM] -->|GET topics + enrichment| TopicsFn
   Enricher -->|POST /admin/enrich| EnrichAdmin[Pages Function: /admin/enrich]
@@ -108,7 +196,11 @@ RFD_REFRESH_SECRET=local
 RFD_REFRESH_INTERVAL_SECONDS=600
 RFD_BASE_URL=https://forums.redflagdeals.com
 REDIRECTS_URL=https://raw.githubusercontent.com/davegallant/rfd-redirect-stripper/main/redirects.json
+MCP_ENABLED=true
+MCP_AUTH_TOKEN=
 ```
+
+`MCP_ENABLED` and `MCP_AUTH_TOKEN` are passed to the app as Wrangler bindings; the token is bound only when it is non-empty and is never logged. With `MCP_AUTH_TOKEN` set, the MCP endpoint is at <http://localhost:8788/mcp> and tracker sync works against the local KV volume. Put the token in `.env` rather than on the command line so it stays out of shell history, and keep `.env` out of git.
 
 Optional manual refresh endpoints:
 
@@ -195,14 +287,24 @@ npm run worker:dev
 
 ### Frontend-only Vite dev
 
-For frontend-only Vite development:
+For frontend work with hot reload, run Wrangler and Vite side by side:
 
 ```sh
-npm run serve
+npm run pages:dev   # Functions, KV, /mcp and /api/tracker on :8788
+npm run serve       # Vite on :3000
 ```
 
-The Vite dev server proxies `/topics.json`, `/enrichment.json`, and `/html` to the configured production Pages origin by default, so it should show live deals without seeding local KV. Override with `VITE_API_ORIGIN` if needed:
+The Vite dev server proxies `/mcp`, `/api`, `/topics.json`, `/enrichment.json`, `/health.json`, and `/html` to `http://127.0.0.1:8788`, so the app, the tracker sync and the MCP endpoint all behave as in production. Point it elsewhere with `VITE_API_PROXY_TARGET` (`VITE_API_ORIGIN` still works as an older name) — for example, to browse live deals without seeding local KV:
 
 ```sh
-VITE_API_ORIGIN=http://localhost:8788 npm run serve
+VITE_API_PROXY_TARGET=https://rfd-fyi.pages.dev npm run serve
+```
+
+A remote target only has the endpoints that deployment has, so `/mcp` and `/api/tracker` may not be there.
+
+To try the personal MCP tools and tracker sync locally, give Wrangler a token binding:
+
+```sh
+npm run build
+npx wrangler pages dev dist --kv TOPICS_KV --binding REFRESH_SECRET=dev --binding MCP_AUTH_TOKEN=dev-token
 ```
