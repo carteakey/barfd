@@ -523,6 +523,21 @@ function readItems(body) {
   return null;
 }
 
+async function readJson(response) {
+  try {
+    return await response.json();
+  } catch {
+    return null;
+  }
+}
+
+/** Uses the server's `error` text (e.g. a 400 naming the bad item) when it sends one. */
+async function describeFailure(response) {
+  const body = await readJson(response);
+  const detail = body && typeof body.error === "string" ? `: ${body.error}` : "";
+  return `Sync failed (HTTP ${response.status})${detail}.`;
+}
+
 async function runSync(token) {
   if (!token) {
     syncStatus.value = "local";
@@ -542,13 +557,13 @@ async function runSync(token) {
     const getResponse = await fetch(TRACKER_API_PATH, { headers: authHeaders(token), cache: "no-store" });
     if (getResponse.status === 501) return fail("Server sync is not enabled; tracking locally.", "local");
     if (getResponse.status === 401 || getResponse.status === 403) return fail("Sync token was rejected.");
-    if (!getResponse.ok) return fail(`Sync failed (HTTP ${getResponse.status}).`);
+    if (!getResponse.ok) return fail(await describeFailure(getResponse));
 
     const remoteItems = readItems(await getResponse.json());
     if (!remoteItems) return fail("Sync failed: unexpected response from server.");
     const remote = normalizeTrackedDealList(remoteItems);
     const local = trackedDeals.value;
-    const merged = mergeTrackedDealLists(local, remote, tombstones);
+    let merged = mergeTrackedDealLists(local, remote, tombstones);
     const pushedTombstones = [...tombstones];
 
     if (!sameList(merged, remote) || pushedTombstones.length) {
@@ -559,9 +574,12 @@ async function runSync(token) {
       });
       if (putResponse.status === 501) return fail("Server sync is not enabled; tracking locally.", "local");
       if (putResponse.status === 401 || putResponse.status === 403) return fail("Sync token was rejected.");
-      if (!putResponse.ok) return fail(`Sync failed (HTTP ${putResponse.status}).`);
+      if (!putResponse.ok) return fail(await describeFailure(putResponse));
       for (const id of pushedTombstones) tombstones.delete(id);
       persistTombstones();
+      // The server answers with what it stored (trimmed, rounded, empty fields dropped); adopt it.
+      const stored = readItems(await readJson(putResponse));
+      if (stored) merged = normalizeTrackedDealList(stored);
     }
 
     // Keep edits made locally while the request was in flight; they sync on the queued pass.

@@ -29,6 +29,11 @@ function jsonResponse(status, body) {
   };
 }
 
+/** Answers a PUT the way the server does: with the list it now stores. */
+function echoPut(_url, init) {
+  return Promise.resolve(jsonResponse(200, { items: JSON.parse(init.body).items, syncAvailable: true }));
+}
+
 function storedDeal(overrides = {}) {
   return {
     id: "a",
@@ -385,7 +390,7 @@ describe("syncTrackedDeals", () => {
           storedDeal({ id: "server", title: "server only" }),
         ],
       }))
-      .mockResolvedValueOnce(jsonResponse(200, { items: [] }));
+      .mockImplementationOnce(echoPut);
     vi.stubGlobal("fetch", fetchMock);
     const mod = await freshImport();
 
@@ -403,6 +408,31 @@ describe("syncTrackedDeals", () => {
     expect(body.replace).toBe(true);
     expect(body.items.map((item) => item.title).sort()).toEqual(["local newer", "local only", "server only"]);
     expect(mod.trackedDeals.value.map((item) => item.id).sort()).toEqual(["local", "server", "shared"]);
+  });
+
+  it("adopts the server's stored copy from the PUT response", async () => {
+    storage.setItem(STORAGE_KEY, JSON.stringify([storedDeal({ title: "local" , updated_at: "2026-12-05T00:00:00.000Z" })]));
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(200, { items: [], syncAvailable: true }))
+      .mockResolvedValueOnce(jsonResponse(200, { items: [storedDeal({ title: "as stored", updated_at: "2026-12-05T00:00:00.000Z" })], syncAvailable: true }));
+    vi.stubGlobal("fetch", fetchMock);
+    const mod = await freshImport();
+
+    await mod.syncTrackedDeals("tok");
+    expect(mod.trackedDeals.value.map((item) => item.title)).toEqual(["as stored"]);
+    expect(JSON.parse(storage.getItem(STORAGE_KEY))[0].title).toBe("as stored");
+  });
+
+  it("shows the server's error text when the PUT is rejected", async () => {
+    storage.setItem(STORAGE_KEY, JSON.stringify([storedDeal()]));
+    vi.stubGlobal("fetch", vi.fn()
+      .mockResolvedValueOnce(jsonResponse(200, { items: [] }))
+      .mockResolvedValueOnce(jsonResponse(400, { error: "items[0]: title is required" })));
+    const mod = await freshImport();
+
+    await mod.syncTrackedDeals("tok");
+    expect(mod.syncError.value).toBe("Sync failed (HTTP 400): items[0]: title is required.");
+    expect(mod.trackedDeals.value).toHaveLength(1);
   });
 
   it("accepts a bare array and skips the PUT when nothing changed", async () => {
@@ -475,12 +505,15 @@ describe("syncTrackedDeals", () => {
   });
 
   it("starts a background sync after a change when a token is stored", async () => {
-    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(200, { items: [] }));
+    const fetchMock = vi.fn((url, init) => (init?.method === "PUT"
+      ? echoPut(url, init)
+      : Promise.resolve(jsonResponse(200, { items: [] }))));
     vi.stubGlobal("fetch", fetchMock);
     const mod = await freshImport();
 
     mod.addTrackedDeal({ title: "x" });
     await vi.waitFor(() => expect(mod.syncStatus.value).toBe("synced"));
+    expect(mod.trackedDeals.value.map((item) => item.title)).toEqual(["x"]);
     expect(fetchMock.mock.calls[0][1].headers.Authorization).toBe("Bearer tok");
     expect(JSON.parse(fetchMock.mock.calls[1][1].body).items).toHaveLength(1);
   });
@@ -489,7 +522,7 @@ describe("syncTrackedDeals", () => {
     let releaseGet;
     const fetchMock = vi.fn()
       .mockImplementationOnce(() => new Promise((resolve) => { releaseGet = () => resolve(jsonResponse(200, { items: [] })); }))
-      .mockResolvedValue(jsonResponse(200, { items: [] }));
+      .mockImplementation((url, init) => (init?.method === "PUT" ? echoPut(url, init) : Promise.resolve(jsonResponse(200, { items: [] }))));
     vi.stubGlobal("fetch", fetchMock);
     const mod = await freshImport();
 
