@@ -21,8 +21,8 @@
             <td>Select next / previous deal</td>
           </tr>
           <tr>
-            <td><kbd>o</kbd></td>
-            <td>Open the selected deal</td>
+            <td><kbd>o</kbd> / <kbd>Enter</kbd></td>
+            <td>Open the selected deal's thread</td>
           </tr>
           <tr>
             <td><kbd>t</kbd></td>
@@ -47,6 +47,18 @@
           <tr>
             <td><kbd>s</kbd></td>
             <td>Cycle sort method</td>
+          </tr>
+          <tr>
+            <td><kbd>h</kbd></td>
+            <td>Hide or show seen deals</td>
+          </tr>
+          <tr>
+            <td><kbd>m</kbd></td>
+            <td>Mark all shown deals as seen</td>
+          </tr>
+          <tr>
+            <td><kbd>Esc</kbd></td>
+            <td>Close this help, a menu or the merchant list, or clear the selection</td>
           </tr>
           <tr>
             <td><strong>Table headers</strong></td>

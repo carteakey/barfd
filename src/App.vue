@@ -2,12 +2,40 @@
 import dayjs from "dayjs";
 import utc from "dayjs/plugin/utc";
 
-import { formatDealAge, getFreshnessStatus } from "./dealMeta.js";
+import { formatDealAge, formatDealExpiry, getFreshnessStatus, getVoteBreakdown } from "./dealMeta.js";
+import { attachTags, TAG_FILTER_PREFIX, tagFilterTerm, visibleTags } from "./enrichment.js";
+import { fetchJson, NOT_MODIFIED } from "./fetchJson.js";
 import { getFilteredSortedTopics, parseFilterTerm } from "./filterTopics.js";
-import { loadUiPreferences, persistUiPreferences, SORT_METHOD_KEYS } from "./preferences.js";
+import { isHotDeal } from "./hotDeals.js";
+import {
+  loadUiPreferences,
+  persistSyncToken,
+  persistUiPreferences,
+  SORT_METHOD_KEYS,
+} from "./preferences.js";
+import { exportLocalStorageSettings, importLocalStorageSettings } from "./settingsTransfer.js";
 import { archived, archiveDeal, unarchiveDeal, isArchived, clearArchived } from "./composables/useArchivedDeals.js";
-import { seen, markSeen, markUnseen, isSeen, markAllSeen, clearSeen } from "./composables/useSeenDeals.js";
+import { seen, markSeen, markUnseen, markAllSeen, clearSeen, reloadSeenDeals } from "./composables/useSeenDeals.js";
+import {
+  addTrackedDeal,
+  deleteTrackedDeal,
+  getTrackedByTopicId,
+  isDealTracked,
+  markTrackedReceived,
+  reloadTrackedDeals,
+  snoozeTrackedDeal,
+  syncError,
+  syncStatus,
+  syncTrackedDeals,
+  trackedDeals,
+  trackedSummary,
+  updateTrackedDeal,
+} from "./composables/useTrackedDeals.js";
 import InfoOverlay from "./components/InfoOverlay.vue";
+import MerchantSheet from "./components/MerchantSheet.vue";
+import SettingsPanel from "./components/SettingsPanel.vue";
+import TrackDealModal from "./components/TrackDealModal.vue";
+import TrackerDrawer from "./components/TrackerDrawer.vue";
 
 import "./theme.css";
 
@@ -15,10 +43,23 @@ dayjs.extend(utc);
 
 const TOPICS_BATCH_SIZE = 100;
 const INFINITE_SCROLL_THRESHOLD_PX = 600;
+const REFRESH_INTERVAL_MS = 5 * 60 * 1000;
+const STALE_FEED_MS = 30 * 60 * 1000;
+const RFD_ORIGIN = "https://forums.redflagdeals.com";
+
+/** Keys that never fire while the user is typing or a modal owns the keyboard. */
+function isEditableTarget(element) {
+  if (!element) return false;
+  return ["INPUT", "TEXTAREA", "SELECT"].includes(element.tagName) || element.isContentEditable;
+}
 
 export default {
   components: {
     InfoOverlay,
+    MerchantSheet,
+    SettingsPanel,
+    TrackDealModal,
+    TrackerDrawer,
   },
 
   setup() {
@@ -33,29 +74,48 @@ export default {
       unarchiveDeal,
       isArchived,
       clearArchived,
+      trackedDeals,
+      trackedSummary,
+      syncStatus,
+      syncError,
+      isDealTracked,
     };
   },
 
   data() {
+    const prefs = loadUiPreferences();
     return {
       filterInput: "",
       activeFilters: this.parseFiltersFromUrl(),
       sortMethod: "score",
       sortBySetByUser: false,
       topics: [],
-      isMobile: false,
+      enrichment: null,
+      health: null,
+      prefs,
+      syncToken: prefs.syncToken,
       currentTheme: "auto",
       darkModeQuery: null,
       themeChangeHandler: null,
       isLoading: false,
       menuOpen: false,
       infoOverlayVisible: false,
-      hideSeen: loadUiPreferences().hideSeen,
+      hideSeen: prefs.hideSeen,
       seenDropdownOpen: false,
       hideArchived: true,
       archivedDropdownOpen: false,
       visibleTopicCount: TOPICS_BATCH_SIZE,
       refreshIntervalId: null,
+      clockIntervalId: null,
+      now: Date.now(),
+      selectedTopicId: null,
+      trackModalVisible: false,
+      trackPrefill: null,
+      trackerVisible: false,
+      settingsVisible: false,
+      merchantSheetVisible: false,
+      merchantSearch: "",
+      notice: "",
     };
   },
 
@@ -64,12 +124,13 @@ export default {
     window.addEventListener("resize", this.handleResize);
     window.addEventListener("scroll", this.handleScroll, { passive: true });
     window.addEventListener("click", this.handleClickOutside);
-    this.detectMobile();
     this.fetchDeals();
-    this.refreshIntervalId = window.setInterval(() => this.fetchDeals(), 5 * 60 * 1000);
+    this.refreshIntervalId = window.setInterval(() => this.fetchDeals(), REFRESH_INTERVAL_MS);
+    this.clockIntervalId = window.setInterval(() => { this.now = Date.now(); }, 30 * 1000);
     this.initializeSortMethod();
     this.initializeTheme();
     this.setupThemeListener();
+    if (this.syncToken) syncTrackedDeals(this.syncToken);
   },
 
   beforeUnmount() {
@@ -77,9 +138,9 @@ export default {
     window.removeEventListener("resize", this.handleResize);
     window.removeEventListener("scroll", this.handleScroll);
     window.removeEventListener("click", this.handleClickOutside);
-    if (this.refreshIntervalId) {
-      window.clearInterval(this.refreshIntervalId);
-    }
+    if (this.refreshIntervalId) window.clearInterval(this.refreshIntervalId);
+    if (this.clockIntervalId) window.clearInterval(this.clockIntervalId);
+    clearTimeout(this.noticeTimer);
     if (this.darkModeQuery && this.themeChangeHandler) {
       this.darkModeQuery.removeEventListener("change", this.themeChangeHandler);
     }
@@ -98,25 +159,60 @@ export default {
     },
 
     hideSeen(val) {
-      persistUiPreferences({ ...loadUiPreferences(), hideSeen: val });
+      if (this.prefs.hideSeen !== val) this.savePrefs({ hideSeen: val });
       this.resetVisibleTopics();
     },
 
     hideArchived() {
       this.resetVisibleTopics();
     },
+
+    syncToken(token) {
+      if (token) syncTrackedDeals(token);
+    },
   },
 
   computed: {
+    taggedTopics() {
+      return attachTags(this.topics, this.enrichment);
+    },
+
+    hiddenMerchantKeys() {
+      return new Set(this.prefs.hiddenMerchants.map((name) => name.toLowerCase()));
+    },
+
+    /** `#tag` terms match tags only; every other term matches title and dealer. */
+    splitFilters() {
+      const tags = [];
+      const text = [];
+      for (const term of this.activeFilters) {
+        if (term.startsWith(TAG_FILTER_PREFIX) && term.length > TAG_FILTER_PREFIX.length) {
+          tags.push(term.slice(TAG_FILTER_PREFIX.length).toLowerCase());
+        } else {
+          text.push(term);
+        }
+      }
+      return { tags, text };
+    },
+
     filteredTopics() {
-      const base = getFilteredSortedTopics(this.topics, this.activeFilters, this.sortMethod);
-      // Access seen.value so Vue tracks reactivity
+      const { tags, text } = this.splitFilters;
+      const base = getFilteredSortedTopics(this.taggedTopics, text, this.sortMethod);
+      // Read the shallow refs so Vue tracks them.
       const seenMap = this.seen;
       const archivedMap = this.archived;
+      const hiddenMerchants = this.hiddenMerchantKeys;
       return base.filter((topic) => {
-        const isHiddenSeen = this.hideSeen && seenMap.has(String(topic.topic_id));
-        const isHiddenArchived = this.hideArchived && archivedMap.has(String(topic.topic_id));
-        return !isHiddenSeen && !isHiddenArchived;
+        const id = String(topic.topic_id);
+        if (this.hideSeen && seenMap.has(id)) return false;
+        if (this.hideArchived && archivedMap.has(id)) return false;
+        const dealer = topic.Offer?.dealer_name?.trim().toLowerCase();
+        if (dealer && hiddenMerchants.has(dealer)) return false;
+        if (tags.length) {
+          const topicTags = topic.tags.map((tag) => tag.toLowerCase());
+          if (!tags.every((tag) => topicTags.includes(tag))) return false;
+        }
+        return true;
       });
     },
 
@@ -128,8 +224,82 @@ export default {
       return this.visibleTopicCount < this.filteredTopics.length;
     },
 
+    topicsById() {
+      const map = {};
+      for (const topic of this.topics) map[String(topic.topic_id)] = topic;
+      return map;
+    },
+
     isRegexError() {
       return parseFilterTerm(this.filterInput).isRegexError;
+    },
+
+    containerClass() {
+      return `layout-${this.prefs.layoutWidth}`;
+    },
+
+    columns() {
+      return this.prefs.columns;
+    },
+
+    feedUpdatedAt() {
+      const time = Date.parse(this.health?.completed_at || "");
+      return Number.isFinite(time) ? time : null;
+    },
+
+    feedUpdatedLabel() {
+      if (this.feedUpdatedAt === null) return "";
+      const minutes = Math.max(0, Math.floor((this.now - this.feedUpdatedAt) / 60000));
+      if (minutes < 1) return "Updated just now";
+      if (minutes < 60) return `Updated ${minutes}m ago`;
+      const hours = Math.floor(minutes / 60);
+      if (hours < 48) return `Updated ${hours}h ago`;
+      return `Updated ${Math.floor(hours / 24)}d ago`;
+    },
+
+    feedStatusClass() {
+      if (this.health?.ok === false) return "feed-status--error";
+      if (this.feedUpdatedAt !== null && this.now - this.feedUpdatedAt > STALE_FEED_MS) return "feed-status--stale";
+      return "feed-status--fresh";
+    },
+
+    feedStatusTitle() {
+      if (this.health?.ok === false) {
+        return this.health.error ? `Last refresh failed: ${this.health.error}` : "The last feed refresh failed.";
+      }
+      return this.feedUpdatedAt === null ? "" : `Feed refreshed ${new Date(this.feedUpdatedAt).toLocaleString()}`;
+    },
+
+    merchantCounts() {
+      const counts = new Map();
+      for (const topic of this.topics) {
+        const name = topic.Offer?.dealer_name?.trim();
+        if (!name) continue;
+        const key = name.toLowerCase();
+        const entry = counts.get(key) || { key, name, count: 0 };
+        entry.count += 1;
+        counts.set(key, entry);
+      }
+      return counts;
+    },
+
+    merchantHiddenOptions() {
+      const search = this.merchantSearch.trim().toLowerCase();
+      return this.prefs.hiddenMerchants
+        .filter((name) => !search || name.toLowerCase().includes(search))
+        .map((name) => ({
+          key: name.toLowerCase(),
+          name,
+          count: this.merchantCounts.get(name.toLowerCase())?.count ?? null,
+        }));
+    },
+
+    merchantVisibleOptions() {
+      const search = this.merchantSearch.trim().toLowerCase();
+      return [...this.merchantCounts.values()]
+        .filter((entry) => !this.hiddenMerchantKeys.has(entry.key))
+        .filter((entry) => !search || entry.key.includes(search))
+        .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
     },
 
     themeIcon() {
@@ -146,6 +316,11 @@ export default {
       return titles[this.currentTheme];
     },
 
+    trackerButtonLabel() {
+      const due = this.trackedSummary.dueCount;
+      return due ? `Follow-up tracker (${due} due)` : "Follow-up tracker";
+    },
+
     sortOptions() {
       return [
         { key: "title", label: "Title", icon: "sort_by_alpha" },
@@ -157,7 +332,6 @@ export default {
         { key: "views", label: "Views", icon: "visibility" },
       ];
     },
-
   },
 
   methods: {
@@ -174,9 +348,23 @@ export default {
     },
 
     formatDealAge,
+    getVoteBreakdown,
+    visibleTags,
+
+    dealExpiry(topic) {
+      return formatDealExpiry(topic.Offer?.expires_at, this.now);
+    },
 
     freshnessStatus(topic) {
       return getFreshnessStatus(topic.last_post_time || topic.post_time);
+    },
+
+    threadUrl(topic) {
+      return `${RFD_ORIGIN}${topic.web_path}`;
+    },
+
+    isHotDeal(topic) {
+      return isHotDeal(topic);
     },
 
     highlightText(text) {
@@ -184,12 +372,12 @@ export default {
       const escapeHtml = (s) => (s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
       let result = escapeHtml(text);
 
-      if (!this.activeFilters || this.activeFilters.length === 0) return result;
+      const terms = this.splitFilters.text;
+      if (!terms.length) return result;
 
-      for (const filter of this.activeFilters) {
+      for (const filter of terms) {
         const { regex, literal, isRegexError } = parseFilterTerm(filter);
         if (regex && !isRegexError) {
-          // Use a version of the regex with the global flag for replace
           const globalRegex = new RegExp(regex.source, regex.flags.includes("g") ? regex.flags : regex.flags + "g");
           result = result.replace(globalRegex, (match) => `<mark>${match}</mark>`);
         } else {
@@ -207,36 +395,55 @@ export default {
       return result;
     },
 
+    // ── Preferences ────────────────────────────────────────────────────
+
+    /** Merges a patch into the UI preferences and persists it. The token is stored separately. */
+    savePrefs(patch) {
+      const next = { ...this.prefs, ...patch };
+      delete next.syncToken;
+      persistUiPreferences(next);
+      this.prefs = loadUiPreferences();
+    },
+
+    updatePreferences(next) {
+      this.savePrefs(next);
+    },
+
+    updateSyncToken(token) {
+      const value = (token || "").trim();
+      persistSyncToken(value);
+      this.syncToken = value;
+      if (!value) {
+        syncStatus.value = "local";
+        syncError.value = "";
+      }
+    },
+
+    // ── Theme ─────────────────────────────────────────────────────────
+
     initializeTheme() {
-      const savedTheme = loadUiPreferences().theme;
-      this.currentTheme = savedTheme;
-      this.applyTheme(savedTheme, true);
+      this.currentTheme = this.prefs.theme;
+      this.applyTheme(this.prefs.theme, true);
     },
 
     setupThemeListener() {
       this.darkModeQuery = window.matchMedia("(prefers-color-scheme: dark)");
-
       this.themeChangeHandler = (e) => {
-        if (loadUiPreferences().theme === "auto") {
+        if (this.currentTheme === "auto") {
           this.applyThemeActual(e.matches ? "dark" : "light");
         }
       };
-
       this.darkModeQuery.addEventListener("change", this.themeChangeHandler);
     },
 
     applyTheme(theme, skipSave = false) {
       this.currentTheme = theme;
-
-      if (!skipSave) {
-        persistUiPreferences({ ...loadUiPreferences(), theme });
-      }
+      if (!skipSave) this.savePrefs({ theme });
 
       let actualTheme = theme;
       if (theme === "auto") {
         actualTheme = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
       }
-
       this.applyThemeActual(actualTheme);
     },
 
@@ -251,18 +458,9 @@ export default {
       this.applyTheme(cycle[this.currentTheme]);
     },
 
-    detectMobile() {
-      const hasTouch =
-        "ontouchstart" in window ||
-        navigator.maxTouchPoints > 0 ||
-        navigator.msMaxTouchPoints > 0;
-
-      const isMobileScreen = window.innerWidth <= 1024;
-      this.isMobile = hasTouch || isMobileScreen;
-    },
+    // ── Scrolling ─────────────────────────────────────────────────────
 
     handleResize() {
-      this.detectMobile();
       this.loadMoreTopicsIfNearBottom();
     },
 
@@ -277,7 +475,6 @@ export default {
 
     loadMoreTopicsIfNearBottom() {
       if (!this.hasMoreDisplayedTopics) return;
-
       const scrollBottom = window.innerHeight + window.scrollY;
       const pageBottom = document.documentElement.offsetHeight;
       if (pageBottom - scrollBottom <= INFINITE_SCROLL_THRESHOLD_PX) {
@@ -285,59 +482,119 @@ export default {
       }
     },
 
-    handleKeyDown(event) {
-      const isInput = ["INPUT", "TEXTAREA"].includes(document.activeElement.tagName);
+    // ── Keyboard ──────────────────────────────────────────────────────
 
-      if (event.key === "/" && !isInput) {
-        event.preventDefault();
-        this.$refs.filterInput.focus();
-      }
-
-      if (event.key === "r" && !isInput) {
-        event.preventDefault();
-        this.fetchDeals();
-      }
-
-      if (event.key === "i" && !isInput) {
-        event.preventDefault();
-        this.toggleInfoOverlay();
-      }
-
-      if (event.key === "Escape" && this.infoOverlayVisible) {
-        event.preventDefault();
-        this.toggleInfoOverlay();
-      }
-
-      if (event.key === "s" && !isInput) {
-        event.preventDefault();
-        const keys = this.sortOptions.map(o => o.key);
-        const idx = keys.indexOf(this.sortMethod);
-        this.setSortMethod(keys[(idx + 1) % keys.length]);
-      }
-
-      if (event.key === "t" && !isInput) {
-        event.preventDefault();
-        this.toggleTheme();
-      }
-
-      if (event.key === "h" && !isInput) {
-        event.preventDefault();
-        this.hideSeen = !this.hideSeen;
-      }
-
-      if (event.key === "m" && !isInput) {
-        event.preventDefault();
-        this.handleMarkAllSeen();
-      }
+    anyDialogOpen() {
+      return this.trackModalVisible || this.trackerVisible || this.settingsVisible
+        || Boolean(document.querySelector("dialog[open]"));
     },
+
+    handleKeyDown(event) {
+      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
+      // Native <dialog>s handle their own Escape and focus.
+      if (this.anyDialogOpen()) return;
+
+      if (event.key === "Escape") {
+        if (this.infoOverlayVisible) this.infoOverlayVisible = false;
+        else if (this.merchantSheetVisible) this.closeMerchantSheet();
+        else if (this.menuOpen || this.seenDropdownOpen || this.archivedDropdownOpen) {
+          this.menuOpen = false;
+          this.seenDropdownOpen = false;
+          this.archivedDropdownOpen = false;
+        } else if (this.selectedTopicId !== null) this.selectedTopicId = null;
+        else return;
+        event.preventDefault();
+        return;
+      }
+
+      if (isEditableTarget(event.target) || isEditableTarget(document.activeElement)) return;
+      if (this.merchantSheetVisible) return;
+
+      if (event.key === "?") {
+        event.preventDefault();
+        this.toggleInfoOverlay();
+        return;
+      }
+      if (this.infoOverlayVisible) return;
+
+      const actions = {
+        "/": () => this.$refs.filterInput?.focus(),
+        j: () => this.moveSelection(1),
+        k: () => this.moveSelection(-1),
+        o: () => this.openSelected(),
+        Enter: () => this.openSelected(),
+        t: () => this.trackSelected(),
+        a: () => this.archiveSelected(),
+        b: () => this.openTracker(),
+        r: () => this.fetchDeals(),
+        s: () => this.cycleSort(),
+        h: () => { this.hideSeen = !this.hideSeen; },
+        m: () => this.handleMarkAllSeen(),
+      };
+      const action = actions[event.key];
+      if (!action) return;
+      // Enter on a focused link or button keeps its native behaviour.
+      if (event.key === "Enter" && event.target?.closest?.("a, button")) return;
+      event.preventDefault();
+      action();
+    },
+
+    selectedTopic() {
+      if (this.selectedTopicId === null) return null;
+      return this.displayedTopics.find((topic) => String(topic.topic_id) === this.selectedTopicId) ?? null;
+    },
+
+    moveSelection(step) {
+      const list = this.displayedTopics;
+      if (!list.length) return;
+      const current = list.findIndex((topic) => String(topic.topic_id) === this.selectedTopicId);
+      let next;
+      if (current === -1) next = step > 0 ? 0 : list.length - 1;
+      else next = Math.min(Math.max(current + step, 0), list.length - 1);
+      if (next === list.length - 1 && this.hasMoreDisplayedTopics) this.visibleTopicCount += TOPICS_BATCH_SIZE;
+      this.selectedTopicId = String(list[next].topic_id);
+      this.$nextTick(() => this.scrollSelectedIntoView());
+    },
+
+    scrollSelectedIntoView() {
+      const candidates = document.querySelectorAll(`[data-topic-id="${this.selectedTopicId}"]`);
+      // The table row and the mobile card both exist; scroll whichever is rendered.
+      const visible = [...candidates].find((el) => el.getClientRects().length > 0) ?? candidates[0];
+      visible?.scrollIntoView?.({ block: "nearest" });
+    },
+
+    openSelected() {
+      const topic = this.selectedTopic();
+      if (!topic) return;
+      this.markSeen(topic.topic_id);
+      window.open(this.threadUrl(topic), "_blank", "noopener");
+    },
+
+    trackSelected() {
+      const topic = this.selectedTopic();
+      if (topic) this.openTrackModal(topic);
+    },
+
+    archiveSelected() {
+      const topic = this.selectedTopic();
+      if (topic) this.toggleArchive(topic);
+    },
+
+    cycleSort() {
+      const keys = this.sortOptions.map((option) => option.key);
+      const index = keys.indexOf(this.sortMethod);
+      this.setSortMethod(keys[(index + 1) % keys.length]);
+    },
+
+    // ── Filters & URL ─────────────────────────────────────────────────
 
     parseFiltersFromUrl() {
       const searchParam = new URLSearchParams(window.location.search).get("filters");
       if (searchParam) {
         try {
           const parsed = JSON.parse(searchParam);
-          return Array.isArray(parsed) ? parsed : [];
-        } catch (e) {
+          return Array.isArray(parsed) ? parsed.filter((term) => typeof term === "string") : [];
+        } catch {
           return [];
         }
       }
@@ -345,10 +602,9 @@ export default {
       const match = hash.match(/filters=([^&]*)/);
       if (match && match[1]) {
         try {
-          const decoded = decodeURIComponent(match[1]);
-          const parsed = JSON.parse(decoded);
-          return Array.isArray(parsed) ? parsed : [];
-        } catch (e) {
+          const parsed = JSON.parse(decodeURIComponent(match[1]));
+          return Array.isArray(parsed) ? parsed.filter((term) => typeof term === "string") : [];
+        } catch {
           return [];
         }
       }
@@ -361,23 +617,25 @@ export default {
     },
 
     updateUrl() {
-      const query = {};
-      if (this.activeFilters.length > 0) {
-        query.filters = JSON.stringify(this.activeFilters);
-      }
-      if (this.sortBySetByUser) {
-        query.sort = this.sortMethod;
-      }
-      this.$router.replace({ path: "/", query });
+      const params = new URLSearchParams();
+      if (this.activeFilters.length > 0) params.set("filters", JSON.stringify(this.activeFilters));
+      if (this.sortBySetByUser) params.set("sort", this.sortMethod);
+      const query = params.toString();
+      window.history.replaceState(window.history.state, "", `${window.location.pathname}${query ? `?${query}` : ""}`);
+    },
+
+    addFilter(term) {
+      const trimmed = term.trim();
+      if (!trimmed || this.activeFilters.includes(trimmed)) return false;
+      this.activeFilters.push(trimmed);
+      this.updateUrl();
+      return true;
     },
 
     applyFilter() {
-      const trimmed = this.filterInput.trim();
-      if (trimmed && !this.activeFilters.includes(trimmed)) {
-        this.activeFilters.push(trimmed);
+      if (this.addFilter(this.filterInput)) {
         this.filterInput = "";
-        this.$refs.filterInput.blur();
-        this.updateUrl();
+        this.$refs.filterInput?.blur();
       }
     },
 
@@ -393,44 +651,70 @@ export default {
     },
 
     filterByDealer(dealerName) {
-      const trimmed = dealerName.trim();
-      if (trimmed && !this.activeFilters.includes(trimmed)) {
-        this.activeFilters.push(trimmed);
-        this.updateUrl();
-      }
+      this.addFilter(dealerName);
       this.filterInput = "";
       this.$nextTick(() => {
         const input = this.$refs.filterInput;
         if (input) {
-          input.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          input.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
           input.focus();
         }
       });
     },
 
-    fetchDeals() {
-      this.isLoading = true;
-      const minLoadingTime = new Promise(resolve => setTimeout(resolve, 500));
+    isTagActive(tag) {
+      return this.activeFilters.includes(tagFilterTerm(tag));
+    },
 
-      Promise.all([
-        fetch(`/topics.json?_=${Date.now()}`, {
-          headers: { "cache-control": "no-cache" },
-        }).then((res) => {
-          if (!res.ok) throw new Error(`HTTP error! status: ${res.status}`);
-          return res.json();
-        }),
-        minLoadingTime,
-      ])
-        .then(([topics]) => {
-          this.topics = Array.isArray(topics) ? topics : [];
+    toggleTagFilter(tag) {
+      const term = tagFilterTerm(tag);
+      const index = this.activeFilters.indexOf(term);
+      if (index === -1) this.addFilter(term);
+      else this.clearFilter(index);
+    },
+
+    // ── Data ──────────────────────────────────────────────────────────
+
+    async fetchDeals() {
+      this.isLoading = true;
+      const minLoadingTime = new Promise((resolve) => setTimeout(resolve, 500));
+      this.fetchHealth();
+      this.fetchEnrichment();
+      try {
+        const [result] = await Promise.all([fetchJson("/topics.json"), minLoadingTime]);
+        if (result !== NOT_MODIFIED) {
+          this.topics = Array.isArray(result.data) ? result.data : [];
           this.resetVisibleTopics();
-        })
-        .catch((err) => {
-          console.error("Failed to fetch deals:", err);
-        })
-        .finally(() => {
-          this.isLoading = false;
-        });
+        }
+      } catch (err) {
+        console.error("Failed to fetch deals:", err);
+      } finally {
+        this.isLoading = false;
+      }
+    },
+
+    async fetchEnrichment() {
+      try {
+        const result = await fetchJson("/enrichment.json");
+        if (result !== NOT_MODIFIED && result.data && typeof result.data === "object") {
+          this.enrichment = result.data;
+        }
+      } catch {
+        // Tags are optional; the list works without them.
+      }
+    },
+
+    async fetchHealth() {
+      try {
+        const result = await fetchJson("/health.json");
+        if (result !== NOT_MODIFIED && result.data && typeof result.data === "object") {
+          this.health = result.data;
+        }
+      } catch {
+        // Missing or failing /health.json only hides the "Updated" label.
+      } finally {
+        this.now = Date.now();
+      }
     },
 
     initializeSortMethod() {
@@ -439,14 +723,15 @@ export default {
         this.sortMethod = urlSort;
         this.sortBySetByUser = true;
       } else {
-        this.sortMethod = loadUiPreferences().sortMethod;
+        this.sortMethod = this.prefs.sortMethod;
       }
     },
 
     setSortMethod(method) {
+      if (!SORT_METHOD_KEYS.includes(method)) return;
       this.sortMethod = method;
       this.sortBySetByUser = true;
-      persistUiPreferences({ ...loadUiPreferences(), sortMethod: method });
+      this.savePrefs({ sortMethod: method });
       this.updateUrl();
     },
 
@@ -459,6 +744,8 @@ export default {
       if (this.sortMethod !== key) return "none";
       return ["title", "dealer"].includes(key) ? "ascending" : "descending";
     },
+
+    // ── Menus ─────────────────────────────────────────────────────────
 
     toggleSeenDropdown() {
       this.seenDropdownOpen = !this.seenDropdownOpen;
@@ -482,32 +769,16 @@ export default {
     },
 
     handleClickOutside(event) {
-      if (this.menuOpen && !event.target.closest('.mobile-menu-wrapper')) {
-        this.closeMenu();
-      }
-      if (this.seenDropdownOpen && !event.target.closest('.seen-dropdown-wrapper')) {
-        this.seenDropdownOpen = false;
-      }
-      if (this.archivedDropdownOpen && !event.target.closest('.archived-dropdown-wrapper')) {
-        this.archivedDropdownOpen = false;
-      }
-    },
-
-    isHotDeal(topic) {
-      const score = Number(topic.score) || 0;
-      if (score < 15) return false;
-
-      const postedAt = dayjs(topic.post_time);
-      if (!postedAt.isValid()) return false;
-
-      const ageHours = Math.max(dayjs().diff(postedAt, "hour", true), 1);
-      const hotness = score / Math.pow(ageHours + 2, 0.6);
-      return hotness >= 5;
+      if (this.menuOpen && !event.target.closest(".mobile-menu-wrapper")) this.closeMenu();
+      if (this.seenDropdownOpen && !event.target.closest(".seen-dropdown-wrapper")) this.seenDropdownOpen = false;
+      if (this.archivedDropdownOpen && !event.target.closest(".archived-dropdown-wrapper")) this.archivedDropdownOpen = false;
     },
 
     toggleInfoOverlay() {
       this.infoOverlayVisible = !this.infoOverlayVisible;
     },
+
+    // ── Seen & archive ────────────────────────────────────────────────
 
     onDealClick(topic) {
       this.markSeen(topic.topic_id);
@@ -522,15 +793,147 @@ export default {
     },
 
     toggleArchive(topic) {
-      if (this.isArchived(topic.topic_id)) {
-        this.unarchiveDeal(topic.topic_id);
-      } else {
-        this.archiveDeal(topic.topic_id);
-      }
+      if (this.isArchived(topic.topic_id)) this.unarchiveDeal(topic.topic_id);
+      else this.archiveDeal(topic.topic_id);
     },
 
     handleClearArchived() {
       this.clearArchived();
+    },
+
+    // ── Tracker ───────────────────────────────────────────────────────
+
+    openTrackModal(topic) {
+      const existing = getTrackedByTopicId(topic.topic_id);
+      this.trackPrefill = existing ?? {
+        topic_id: String(topic.topic_id),
+        title: topic.title,
+        dealer: topic.Offer?.dealer_name || "",
+        thread_url: this.threadUrl(topic),
+        offer_url: topic.Offer?.url || "",
+      };
+      this.trackModalVisible = true;
+    },
+
+    openManualTrack() {
+      this.trackPrefill = null;
+      this.trackModalVisible = true;
+    },
+
+    editTracked(item) {
+      this.trackPrefill = { ...item };
+      this.trackModalVisible = true;
+    },
+
+    closeTrackModal() {
+      this.trackModalVisible = false;
+      this.trackPrefill = null;
+    },
+
+    saveTracked(payload) {
+      const result = payload.id ? updateTrackedDeal(payload.id, payload) : addTrackedDeal(payload);
+      if (result.error) {
+        this.showNotice(`Could not save: ${result.error}`);
+        return;
+      }
+      this.closeTrackModal();
+      this.showNotice(payload.id ? "Follow-up updated." : "Deal tracked for follow-up.");
+    },
+
+    openTracker() {
+      this.trackerVisible = true;
+    },
+
+    markReceived(id) {
+      markTrackedReceived(id);
+    },
+
+    snoozeTracked(id, days) {
+      snoozeTrackedDeal(id, days);
+    },
+
+    deleteTracked(id) {
+      deleteTrackedDeal(id);
+    },
+
+    syncNow() {
+      if (!this.syncToken) {
+        this.showNotice("Add a personal token in Settings to sync your tracker across devices.");
+        return;
+      }
+      syncTrackedDeals(this.syncToken);
+    },
+
+    // ── Settings & merchants ──────────────────────────────────────────
+
+    openSettings() {
+      this.settingsVisible = true;
+    },
+
+    openMerchantSheetFromSettings() {
+      this.settingsVisible = false;
+      this.openMerchantSheet();
+    },
+
+    openMerchantSheet() {
+      this.merchantSearch = "";
+      this.merchantSheetVisible = true;
+    },
+
+    closeMerchantSheet() {
+      this.merchantSheetVisible = false;
+    },
+
+    hideMerchant(name) {
+      this.savePrefs({ hiddenMerchants: [...this.prefs.hiddenMerchants, name] });
+    },
+
+    unhideMerchant(name) {
+      const key = name.toLowerCase();
+      this.savePrefs({ hiddenMerchants: this.prefs.hiddenMerchants.filter((item) => item.toLowerCase() !== key) });
+    },
+
+    clearHiddenMerchants() {
+      this.savePrefs({ hiddenMerchants: [] });
+    },
+
+    exportSettings() {
+      const blob = new Blob([exportLocalStorageSettings()], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `barfd-settings-${dayjs().format("YYYY-MM-DD")}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 0);
+    },
+
+    async importSettings(file) {
+      let ok = false;
+      try {
+        ok = importLocalStorageSettings(await file.text());
+      } catch {
+        ok = false;
+      }
+      if (!ok) {
+        this.showNotice("That file is not a valid barfd settings backup.");
+        return;
+      }
+      reloadTrackedDeals();
+      reloadSeenDeals();
+      this.prefs = loadUiPreferences();
+      this.hideSeen = this.prefs.hideSeen;
+      if (!this.sortBySetByUser) this.sortMethod = this.prefs.sortMethod;
+      this.applyTheme(this.prefs.theme, true);
+      this.showNotice("Settings restored.");
+      if (this.syncToken) syncTrackedDeals(this.syncToken);
+    },
+
+    showNotice(message) {
+      this.notice = message;
+      clearTimeout(this.noticeTimer);
+      this.noticeTimer = setTimeout(() => { this.notice = ""; }, 4000);
     },
   },
 };
@@ -538,15 +941,21 @@ export default {
 
 <template>
   <div id="app">
-    <div class="container">
+    <div class="container" :class="containerClass">
       <div class="header">
         <div class="header-controls">
           <div class="filter-wrapper">
             <div class="filter-container" :class="{ 'has-active-filters': activeFilters.length > 0 }">
-              <span v-for="(filter, index) in activeFilters" :key="index" class="filter-tag">
+              <span v-for="(filter, index) in activeFilters" :key="filter" class="filter-tag">
                 {{ filter }}
-                <button class="filter-tag-clear" @click="clearFilter(index)" title="Clear filter">
-                  <span class="material-symbols-outlined">close</span>
+                <button
+                  type="button"
+                  class="filter-tag-clear"
+                  :aria-label="`Remove filter ${filter}`"
+                  title="Clear filter"
+                  @click="clearFilter(index)"
+                >
+                  <span class="material-symbols-outlined" aria-hidden="true">close</span>
                 </button>
               </span>
               <input
@@ -554,129 +963,191 @@ export default {
                 v-model="filterInput"
                 type="text"
                 placeholder="filter"
+                aria-label="Filter deals"
                 class="search-input"
                 :class="{ 'search-input--regex-error': isRegexError }"
                 :title="isRegexError ? 'Invalid regex' : ''"
-              @keyup.enter="applyFilter"
-              @keyup.esc="$refs.filterInput.blur()"
-            />
+                @keyup.enter="applyFilter"
+                @keyup.esc="$refs.filterInput.blur()"
+              />
             </div>
           </div>
           <!-- Desktop buttons -->
-          <button class="icon-button desktop-only" title="Refresh deals" @click="fetchDeals" :disabled="isLoading">
-            <span class="material-symbols-outlined" :class="{ 'spinning': isLoading }">refresh</span>
+          <button type="button" class="icon-button desktop-only" title="Refresh deals" aria-label="Refresh deals" :disabled="isLoading" @click="fetchDeals">
+            <span class="material-symbols-outlined" :class="{ 'spinning': isLoading }" aria-hidden="true">refresh</span>
           </button>
           <div class="seen-dropdown-wrapper desktop-only">
-            <button class="icon-button" :class="{ active: hideSeen }" title="Seen deals" @click="toggleSeenDropdown">
-              <span class="material-symbols-outlined">{{ hideSeen ? 'visibility_off' : 'visibility' }}</span>
+            <button
+              type="button"
+              class="icon-button"
+              :class="{ active: hideSeen }"
+              title="Seen deals"
+              aria-label="Seen deals"
+              :aria-expanded="seenDropdownOpen"
+              @click="toggleSeenDropdown"
+            >
+              <span class="material-symbols-outlined" aria-hidden="true">{{ hideSeen ? 'visibility_off' : 'visibility' }}</span>
             </button>
-            <div class="seen-dropdown" v-if="seenDropdownOpen" @click.stop>
-              <button class="dropdown-item" :class="{ active: hideSeen }" @click="hideSeen = !hideSeen; seenDropdownOpen = false">
-                <span class="material-symbols-outlined">{{ hideSeen ? 'visibility' : 'visibility_off' }}</span>
+            <div v-if="seenDropdownOpen" class="seen-dropdown" @click.stop>
+              <button type="button" class="dropdown-item" :class="{ active: hideSeen }" @click="hideSeen = !hideSeen; seenDropdownOpen = false">
+                <span class="material-symbols-outlined" aria-hidden="true">{{ hideSeen ? 'visibility' : 'visibility_off' }}</span>
                 <span>{{ hideSeen ? 'Show seen' : 'Hide seen' }}</span>
               </button>
-              <button class="dropdown-item" @click="handleMarkAllSeen(); seenDropdownOpen = false">
-                <span class="material-symbols-outlined">done_all</span>
+              <button type="button" class="dropdown-item" @click="handleMarkAllSeen(); seenDropdownOpen = false">
+                <span class="material-symbols-outlined" aria-hidden="true">done_all</span>
                 <span>Mark all seen</span>
               </button>
-              <button class="dropdown-item" @click="handleClearSeen(); seenDropdownOpen = false" :disabled="seen.size === 0">
-                <span class="material-symbols-outlined">ink_eraser</span>
+              <button type="button" class="dropdown-item" :disabled="seen.size === 0" @click="handleClearSeen(); seenDropdownOpen = false">
+                <span class="material-symbols-outlined" aria-hidden="true">ink_eraser</span>
                 <span>Clear seen</span>
               </button>
             </div>
           </div>
           <div class="archived-dropdown-wrapper desktop-only">
-            <button class="icon-button" :class="{ active: hideArchived }" title="Archived deals" @click="toggleArchivedDropdown">
-              <span class="material-symbols-outlined">{{ hideArchived ? 'archive' : 'inventory_2' }}</span>
+            <button
+              type="button"
+              class="icon-button"
+              :class="{ active: hideArchived }"
+              title="Archived deals"
+              aria-label="Archived deals"
+              :aria-expanded="archivedDropdownOpen"
+              @click="toggleArchivedDropdown"
+            >
+              <span class="material-symbols-outlined" aria-hidden="true">{{ hideArchived ? 'archive' : 'inventory_2' }}</span>
             </button>
-            <div class="seen-dropdown" v-if="archivedDropdownOpen" @click.stop>
-              <button class="dropdown-item" :class="{ active: hideArchived }" @click="hideArchived = !hideArchived; archivedDropdownOpen = false">
-                <span class="material-symbols-outlined">{{ hideArchived ? 'unarchive' : 'archive' }}</span>
+            <div v-if="archivedDropdownOpen" class="seen-dropdown" @click.stop>
+              <button type="button" class="dropdown-item" :class="{ active: hideArchived }" @click="hideArchived = !hideArchived; archivedDropdownOpen = false">
+                <span class="material-symbols-outlined" aria-hidden="true">{{ hideArchived ? 'unarchive' : 'archive' }}</span>
                 <span>{{ hideArchived ? 'Show archived' : 'Hide archived' }}</span>
               </button>
-              <button class="dropdown-item" @click="handleClearArchived(); archivedDropdownOpen = false" :disabled="archived.size === 0">
-                <span class="material-symbols-outlined">inventory_2</span>
+              <button type="button" class="dropdown-item" :disabled="archived.size === 0" @click="handleClearArchived(); archivedDropdownOpen = false">
+                <span class="material-symbols-outlined" aria-hidden="true">inventory_2</span>
                 <span>Unarchive all</span>
               </button>
             </div>
           </div>
-          <button class="icon-button desktop-only" :title="themeTitle" @click="toggleTheme">
-            <span class="material-symbols-outlined">{{ themeIcon }}</span>
+          <button
+            type="button"
+            class="icon-button tracker-button"
+            :title="trackerButtonLabel"
+            :aria-label="trackerButtonLabel"
+            @click="openTracker"
+          >
+            <span class="material-symbols-outlined" aria-hidden="true">savings</span>
+            <span v-if="trackedSummary.dueCount > 0" class="header-badge badge-due" aria-hidden="true">{{ trackedSummary.dueCount }}</span>
           </button>
-          <button class="icon-button desktop-only" title="Info" @click="toggleInfoOverlay">
-            <span class="material-symbols-outlined">info</span>
+          <button
+            v-if="prefs.showMcpInHeader"
+            type="button"
+            class="icon-button desktop-only"
+            title="MCP / AI access"
+            aria-label="MCP / AI access"
+            @click="openSettings"
+          >
+            <span class="material-symbols-outlined" aria-hidden="true">smart_toy</span>
+          </button>
+          <button type="button" class="icon-button desktop-only" :title="themeTitle" :aria-label="themeTitle" @click="toggleTheme">
+            <span class="material-symbols-outlined" aria-hidden="true">{{ themeIcon }}</span>
+          </button>
+          <button type="button" class="icon-button desktop-only" title="Settings" aria-label="Settings" @click="openSettings">
+            <span class="material-symbols-outlined" aria-hidden="true">settings</span>
+          </button>
+          <button type="button" class="icon-button desktop-only" title="Info and keyboard shortcuts (?)" aria-label="Info and keyboard shortcuts" @click="toggleInfoOverlay">
+            <span class="material-symbols-outlined" aria-hidden="true">info</span>
           </button>
           <div class="mobile-menu-wrapper mobile-only">
-            <button class="icon-button" title="Menu" @click="toggleMenu">
-              <span class="material-symbols-outlined">{{ menuOpen ? 'close' : 'menu' }}</span>
+            <button
+              type="button"
+              class="icon-button"
+              :title="menuOpen ? 'Close menu' : 'Menu'"
+              :aria-label="menuOpen ? 'Close menu' : 'Menu'"
+              :aria-expanded="menuOpen"
+              @click="toggleMenu"
+            >
+              <span class="material-symbols-outlined" aria-hidden="true">{{ menuOpen ? 'close' : 'menu' }}</span>
             </button>
-            <div class="mobile-dropdown" v-if="menuOpen" @click.stop>
-              <button class="dropdown-item" @click="handleMenuAction(fetchDeals)" :disabled="isLoading">
-                <span class="material-symbols-outlined" :class="{ 'spinning': isLoading }">refresh</span>
+            <div v-if="menuOpen" class="mobile-dropdown" @click.stop>
+              <button type="button" class="dropdown-item" :disabled="isLoading" @click="handleMenuAction(fetchDeals)">
+                <span class="material-symbols-outlined" :class="{ 'spinning': isLoading }" aria-hidden="true">refresh</span>
                 <span>Refresh</span>
               </button>
-              <div class="dropdown-divider"></div>
-              <div class="dropdown-section-label">Sort by</div>
-              <button
-                v-for="opt in sortOptions"
-                :key="opt.key"
-                class="dropdown-item"
-                :class="{ active: sortMethod === opt.key }"
-                @click="handleMenuAction(() => setSortMethod(opt.key))"
-              >
-                <span class="material-symbols-outlined">{{ opt.icon }}</span>
-                <span>{{ opt.label }}</span>
+              <button type="button" class="dropdown-item" @click="handleMenuAction(openSettings)">
+                <span class="material-symbols-outlined" aria-hidden="true">settings</span>
+                <span>Settings</span>
+              </button>
+              <button type="button" class="dropdown-item" @click="handleMenuAction(openMerchantSheet)">
+                <span class="material-symbols-outlined" aria-hidden="true">storefront</span>
+                <span>Merchants ({{ prefs.hiddenMerchants.length }} hidden)</span>
               </button>
               <div class="dropdown-divider"></div>
               <div class="dropdown-section-label">Seen deals</div>
-              <button class="dropdown-item" :class="{ active: hideSeen }" @click="handleMenuAction(() => { hideSeen = !hideSeen })">
-                <span class="material-symbols-outlined">{{ hideSeen ? 'visibility' : 'visibility_off' }}</span>
+              <button type="button" class="dropdown-item" :class="{ active: hideSeen }" @click="handleMenuAction(() => { hideSeen = !hideSeen })">
+                <span class="material-symbols-outlined" aria-hidden="true">{{ hideSeen ? 'visibility' : 'visibility_off' }}</span>
                 <span>{{ hideSeen ? 'Show seen' : 'Hide seen' }}</span>
               </button>
-              <button class="dropdown-item" @click="handleMenuAction(handleMarkAllSeen)">
-                <span class="material-symbols-outlined">done_all</span>
+              <button type="button" class="dropdown-item" @click="handleMenuAction(handleMarkAllSeen)">
+                <span class="material-symbols-outlined" aria-hidden="true">done_all</span>
                 <span>Mark all seen</span>
               </button>
-              <button class="dropdown-item" @click="handleMenuAction(handleClearSeen)" :disabled="seen.size === 0">
-                <span class="material-symbols-outlined">ink_eraser</span>
+              <button type="button" class="dropdown-item" :disabled="seen.size === 0" @click="handleMenuAction(handleClearSeen)">
+                <span class="material-symbols-outlined" aria-hidden="true">ink_eraser</span>
                 <span>Clear seen</span>
               </button>
               <div class="dropdown-divider"></div>
               <div class="dropdown-section-label">Archived deals</div>
-              <button class="dropdown-item" :class="{ active: hideArchived }" @click="handleMenuAction(() => { hideArchived = !hideArchived })">
-                <span class="material-symbols-outlined">{{ hideArchived ? 'unarchive' : 'archive' }}</span>
+              <button type="button" class="dropdown-item" :class="{ active: hideArchived }" @click="handleMenuAction(() => { hideArchived = !hideArchived })">
+                <span class="material-symbols-outlined" aria-hidden="true">{{ hideArchived ? 'unarchive' : 'archive' }}</span>
                 <span>{{ hideArchived ? 'Show archived' : 'Hide archived' }}</span>
               </button>
-              <button class="dropdown-item" @click="handleMenuAction(handleClearArchived)" :disabled="archived.size === 0">
-                <span class="material-symbols-outlined">inventory_2</span>
+              <button type="button" class="dropdown-item" :disabled="archived.size === 0" @click="handleMenuAction(handleClearArchived)">
+                <span class="material-symbols-outlined" aria-hidden="true">inventory_2</span>
                 <span>Unarchive all</span>
               </button>
               <div class="dropdown-divider"></div>
-              <button class="dropdown-item" @click="handleMenuAction(toggleInfoOverlay)">
-                <span class="material-symbols-outlined">info</span>
+              <button type="button" class="dropdown-item" @click="handleMenuAction(toggleInfoOverlay)">
+                <span class="material-symbols-outlined" aria-hidden="true">info</span>
                 <span>Info</span>
               </button>
-              <button class="dropdown-item" @click="handleMenuAction(toggleTheme)">
-                <span class="material-symbols-outlined">{{ themeIcon }}</span>
+              <button type="button" class="dropdown-item" @click="handleMenuAction(toggleTheme)">
+                <span class="material-symbols-outlined" aria-hidden="true">{{ themeIcon }}</span>
                 <span>{{ themeTitle.split('(')[0].trim() }}</span>
               </button>
             </div>
           </div>
         </div>
+
+        <div class="feed-status-bar">
+          <span class="feed-status-bar__summary" :class="feedStatusClass" :title="feedStatusTitle" role="status">
+            <strong>barfd</strong>
+            <span>· Showing {{ filteredTopics.length }} of {{ topics.length }} deals</span>
+            <span v-if="feedUpdatedLabel">· {{ feedUpdatedLabel }}</span>
+            <span v-if="health && health.ok === false">· Refresh failing</span>
+          </span>
+          <span v-if="notice" class="feed-status-bar__notice" role="status">{{ notice }}</span>
+          <select
+            class="feed-status-bar__sort"
+            aria-label="Sort deals"
+            :value="sortMethod"
+            @change="setSortMethod($event.target.value)"
+          >
+            <option v-for="opt in sortOptions" :key="opt.key" :value="opt.key">Sort: {{ opt.label }}</option>
+          </select>
+        </div>
       </div>
+
       <div v-if="isLoading && topics.length === 0" class="loading-container">
-        <span class="material-symbols-outlined spinning loading-spinner">refresh</span>
+        <span class="material-symbols-outlined spinning loading-spinner" aria-hidden="true">refresh</span>
         <p>Loading deals...</p>
       </div>
-      <div class="cards-wrapper" v-else>
+      <div v-else class="cards-wrapper">
         <div v-if="isLoading" class="loading-overlay">
-          <span class="material-symbols-outlined spinning loading-spinner">refresh</span>
+          <span class="material-symbols-outlined spinning loading-spinner" aria-hidden="true">refresh</span>
         </div>
         <div class="list-view">
           <div v-if="filteredTopics.length === 0" class="empty-state">
-            <span class="material-symbols-outlined">search_off</span>
+            <span class="material-symbols-outlined" aria-hidden="true">search_off</span>
             <p>No deals match your filters.</p>
-            <button v-if="activeFilters.length > 0" class="empty-state-button" @click="clearAllFilters">
+            <button v-if="activeFilters.length > 0" type="button" class="empty-state-button" @click="clearAllFilters">
               Clear filters
             </button>
           </div>
@@ -688,53 +1159,59 @@ export default {
                   <col class="deal-table__col-score" />
                   <col class="deal-table__col-title" />
                   <col class="deal-table__col-dealer" />
+                  <col v-if="columns.tags" class="deal-table__col-tags col-tags" />
+                  <col v-if="columns.votes" class="deal-table__col-votes col-votes" />
                   <col class="deal-table__col-number" />
-                  <col class="deal-table__col-number" />
+                  <col class="deal-table__col-number col-views" />
+                  <col class="deal-table__col-date col-posted" />
                   <col class="deal-table__col-date" />
-                  <col class="deal-table__col-date" />
+                  <col v-if="columns.expires" class="deal-table__col-expires col-expires" />
                   <col class="deal-table__col-status" />
-                  <col class="deal-table__col-age" />
+                  <col class="deal-table__col-age col-age" />
                   <col class="deal-table__col-links" />
                 </colgroup>
                 <thead>
                   <tr>
                     <th scope="col" :aria-sort="sortAriaSort('score')">
-                      <button class="table-sort-button" :class="{ active: sortMethod === 'score' }" title="Sort by score" @click="setSortMethod('score')">
+                      <button type="button" class="table-sort-button" :class="{ active: sortMethod === 'score' }" title="Sort by score" @click="setSortMethod('score')">
                         Score <span class="table-sort-indicator">{{ sortIndicator('score') }}</span>
                       </button>
                     </th>
                     <th scope="col" :aria-sort="sortAriaSort('title')">
-                      <button class="table-sort-button" :class="{ active: sortMethod === 'title' }" title="Sort by title" @click="setSortMethod('title')">
+                      <button type="button" class="table-sort-button" :class="{ active: sortMethod === 'title' }" title="Sort by title" @click="setSortMethod('title')">
                         Deal <span class="table-sort-indicator">{{ sortIndicator('title') }}</span>
                       </button>
                     </th>
                     <th scope="col" :aria-sort="sortAriaSort('dealer')">
-                      <button class="table-sort-button" :class="{ active: sortMethod === 'dealer' }" title="Sort by dealer" @click="setSortMethod('dealer')">
+                      <button type="button" class="table-sort-button" :class="{ active: sortMethod === 'dealer' }" title="Sort by dealer" @click="setSortMethod('dealer')">
                         Dealer <span class="table-sort-indicator">{{ sortIndicator('dealer') }}</span>
                       </button>
                     </th>
+                    <th v-if="columns.tags" scope="col" class="col-tags" title="AI-generated categories; click one to filter">Tags</th>
+                    <th v-if="columns.votes" scope="col" class="deal-table__number col-votes" title="Up and down votes">Votes</th>
                     <th scope="col" class="deal-table__number" :aria-sort="sortAriaSort('replies')">
-                      <button class="table-sort-button" :class="{ active: sortMethod === 'replies' }" title="Sort by replies" @click="setSortMethod('replies')">
+                      <button type="button" class="table-sort-button" :class="{ active: sortMethod === 'replies' }" title="Sort by replies" @click="setSortMethod('replies')">
                         Replies <span class="table-sort-indicator">{{ sortIndicator('replies') }}</span>
                       </button>
                     </th>
-                    <th scope="col" class="deal-table__number" :aria-sort="sortAriaSort('views')">
-                      <button class="table-sort-button" :class="{ active: sortMethod === 'views' }" title="Sort by views" @click="setSortMethod('views')">
+                    <th scope="col" class="deal-table__number col-views" :aria-sort="sortAriaSort('views')">
+                      <button type="button" class="table-sort-button" :class="{ active: sortMethod === 'views' }" title="Sort by views" @click="setSortMethod('views')">
                         Views <span class="table-sort-indicator">{{ sortIndicator('views') }}</span>
                       </button>
                     </th>
-                    <th scope="col" :aria-sort="sortAriaSort('thread_start')">
-                      <button class="table-sort-button" :class="{ active: sortMethod === 'thread_start' }" title="Sort by thread start" @click="setSortMethod('thread_start')">
+                    <th scope="col" class="col-posted" :aria-sort="sortAriaSort('thread_start')">
+                      <button type="button" class="table-sort-button" :class="{ active: sortMethod === 'thread_start' }" title="Sort by thread start" @click="setSortMethod('thread_start')">
                         Posted <span class="table-sort-indicator">{{ sortIndicator('thread_start') }}</span>
                       </button>
                     </th>
                     <th scope="col" :aria-sort="sortAriaSort('post_time')">
-                      <button class="table-sort-button" :class="{ active: sortMethod === 'post_time' }" title="Sort by last reply" @click="setSortMethod('post_time')">
+                      <button type="button" class="table-sort-button" :class="{ active: sortMethod === 'post_time' }" title="Sort by last reply" @click="setSortMethod('post_time')">
                         Last reply <span class="table-sort-indicator">{{ sortIndicator('post_time') }}</span>
                       </button>
                     </th>
+                    <th v-if="columns.expires" scope="col" class="col-expires" title="Offer expiry">Expires</th>
                     <th scope="col" title="Fresh: ≤24h · Active: ≤7d · Aging: ≤30d · Stale: &gt;30d">Status</th>
-                    <th scope="col" title="Time since original post">Age</th>
+                    <th scope="col" class="col-age" title="Time since original post">Age</th>
                     <th scope="col" class="deal-table__links">Links</th>
                   </tr>
                 </thead>
@@ -743,21 +1220,20 @@ export default {
                     v-for="topic in displayedTopics"
                     :key="topic.topic_id"
                     class="deal-row"
+                    :data-topic-id="topic.topic_id"
                     :class="{
                       'deal-row--seen': seen.has(String(topic.topic_id)),
                       'deal-row--archived': archived.has(String(topic.topic_id)),
                       'deal-row--hot': isHotDeal(topic),
+                      'deal-row--selected': selectedTopicId === String(topic.topic_id),
                     }"
+                    :aria-selected="selectedTopicId === String(topic.topic_id) ? 'true' : undefined"
                     @click.capture="onDealClick(topic)"
                   >
                     <td class="deal-table__score">
                       <span
                         class="score-bubble"
-                        :class="{
-                          positive: topic.score > 0,
-                          negative: topic.score < 0,
-                          neutral: topic.score === 0,
-                        }"
+                        :class="{ positive: topic.score > 0, negative: topic.score < 0, neutral: topic.score === 0 }"
                       >
                         <span v-if="topic.score > 0">+{{ topic.score }}</span>
                         <span v-else>{{ topic.score }}</span>
@@ -766,8 +1242,9 @@ export default {
                     <td class="deal-table__title">
                       <span v-if="isHotDeal(topic)" class="hot-deal-icon" title="Hot deal" aria-label="Hot deal">🔥</span>
                       <a
-                        :href="`https://forums.redflagdeals.com${topic.web_path}`"
+                        :href="threadUrl(topic)"
                         target="_blank"
+                        rel="noopener noreferrer"
                         class="deal-title"
                         :title="topic.title"
                         v-html="highlightText(topic.title)"
@@ -776,6 +1253,7 @@ export default {
                     <td class="deal-table__dealer">
                       <button
                         v-if="topic.Offer?.dealer_name"
+                        type="button"
                         class="deal-table__dealer-button"
                         :title="`Filter by ${topic.Offer.dealer_name}`"
                         @click="filterByDealer(topic.Offer.dealer_name)"
@@ -783,52 +1261,191 @@ export default {
                       ></button>
                       <span v-else class="deal-table__muted">—</span>
                     </td>
+                    <td v-if="columns.tags" class="deal-table__tags col-tags">
+                      <button
+                        v-for="tag in visibleTags(topic.tags)"
+                        :key="tag"
+                        type="button"
+                        class="tag-pill"
+                        :class="{ active: isTagActive(tag) }"
+                        :aria-pressed="isTagActive(tag)"
+                        :title="isTagActive(tag) ? `Remove #${tag} filter` : `Filter by #${tag}`"
+                        @click="toggleTagFilter(tag)"
+                      >{{ tag }}</button>
+                    </td>
+                    <td
+                      v-if="columns.votes"
+                      class="deal-table__votes col-votes"
+                      :class="{ 'deal-table__votes--controversial': getVoteBreakdown(topic).isControversial }"
+                      :title="getVoteBreakdown(topic).ratio === null ? 'No votes' : `${getVoteBreakdown(topic).ratio}% upvoted`"
+                    >{{ getVoteBreakdown(topic).label }}</td>
                     <td class="deal-table__number">{{ formatCount(topic.total_replies) }}</td>
-                    <td class="deal-table__number">{{ formatCount(topic.total_views) }}</td>
-                    <td class="deal-table__date" :title="formatDate(topic.post_time)">{{ formatTableDate(topic.post_time) }}</td>
+                    <td class="deal-table__number col-views">{{ formatCount(topic.total_views) }}</td>
+                    <td class="deal-table__date col-posted" :title="formatDate(topic.post_time)">{{ formatTableDate(topic.post_time) }}</td>
                     <td class="deal-table__date" :title="formatDate(topic.last_post_time)">{{ formatTableDate(topic.last_post_time) }}</td>
+                    <td
+                      v-if="columns.expires"
+                      class="deal-table__expires col-expires"
+                      :class="dealExpiry(topic) ? `deal-table__expires--${dealExpiry(topic).urgency}` : ''"
+                      :title="dealExpiry(topic)?.title || 'No expiry listed'"
+                    >{{ dealExpiry(topic)?.label || "—" }}</td>
                     <td class="deal-table__status" :title="freshnessStatus(topic).description">
                       <span class="freshness-indicator" :class="`freshness-indicator--${freshnessStatus(topic).key}`">
                         <span class="material-symbols-outlined freshness-icon" aria-hidden="true">{{ freshnessStatus(topic).icon }}</span>
                         {{ freshnessStatus(topic).label }}
                       </span>
                     </td>
-                    <td class="deal-table__age" :title="`Posted ${formatDate(topic.post_time)}`">{{ formatDealAge(topic.post_time) }}</td>
+                    <td class="deal-table__age col-age" :title="`Posted ${formatDate(topic.post_time)}`">{{ formatDealAge(topic.post_time) }}</td>
                     <td class="deal-table__links">
-                      <a
-                        :href="`https://forums.redflagdeals.com${topic.web_path}`"
-                        target="_blank"
-                        class="table-icon-link"
-                        title="Open thread"
-                        aria-label="Open thread"
-                      >
-                        <span class="material-symbols-outlined">forum</span>
-                      </a>
-                      <a
-                        v-if="topic.Offer?.url"
-                        :href="topic.Offer.url"
-                        target="_blank"
-                        class="table-icon-link"
-                        title="Open offer"
-                        aria-label="Open offer"
-                      >
-                        <span class="material-symbols-outlined">open_in_new</span>
-                      </a>
-                      <button
-                        class="table-icon-link table-action-button"
-                        :class="{ 'table-action-button--archived': isArchived(topic.topic_id) }"
-                        :title="isArchived(topic.topic_id) ? 'Unarchive deal' : 'Archive deal'"
-                        :aria-label="isArchived(topic.topic_id) ? 'Unarchive deal' : 'Archive deal'"
-                        :aria-pressed="isArchived(topic.topic_id)"
-                        @click.stop="toggleArchive(topic)"
-                      >
-                        <span class="material-symbols-outlined">{{ isArchived(topic.topic_id) ? 'unarchive' : 'archive' }}</span>
-                      </button>
+                      <div class="deal-table__links-grid">
+                        <a
+                          :href="threadUrl(topic)"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          class="table-icon-link"
+                          title="Open thread"
+                          aria-label="Open thread"
+                        >
+                          <span class="material-symbols-outlined" aria-hidden="true">forum</span>
+                        </a>
+                        <a
+                          v-if="topic.Offer?.url"
+                          :href="topic.Offer.url"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          class="table-icon-link"
+                          title="Open offer"
+                          aria-label="Open offer"
+                        >
+                          <span class="material-symbols-outlined" aria-hidden="true">open_in_new</span>
+                        </a>
+                        <span v-else class="table-icon-slot" aria-hidden="true"></span>
+                        <button
+                          type="button"
+                          class="table-icon-link table-action-button"
+                          :class="{ 'table-action-button--tracked': isDealTracked(topic.topic_id) }"
+                          :title="isDealTracked(topic.topic_id) ? 'Edit follow-up' : 'Track for follow-up'"
+                          :aria-label="isDealTracked(topic.topic_id) ? 'Edit follow-up' : 'Track for follow-up'"
+                          @click.stop="openTrackModal(topic)"
+                        >
+                          <span class="material-symbols-outlined" aria-hidden="true">{{ isDealTracked(topic.topic_id) ? 'bookmark_added' : 'bookmark_add' }}</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="table-icon-link table-action-button"
+                          :class="{ 'table-action-button--archived': isArchived(topic.topic_id) }"
+                          :title="isArchived(topic.topic_id) ? 'Unarchive deal' : 'Archive deal'"
+                          :aria-label="isArchived(topic.topic_id) ? 'Unarchive deal' : 'Archive deal'"
+                          :aria-pressed="isArchived(topic.topic_id)"
+                          @click.stop="toggleArchive(topic)"
+                        >
+                          <span class="material-symbols-outlined" aria-hidden="true">{{ isArchived(topic.topic_id) ? 'unarchive' : 'archive' }}</span>
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 </tbody>
               </table>
             </div>
+
+            <ul class="mobile-deals-list" aria-label="Deals">
+              <li
+                v-for="topic in displayedTopics"
+                :key="topic.topic_id"
+                class="deal-card"
+                :data-topic-id="topic.topic_id"
+                :class="{
+                  'deal-row--seen': seen.has(String(topic.topic_id)),
+                  'deal-row--archived': archived.has(String(topic.topic_id)),
+                  'deal-row--selected': selectedTopicId === String(topic.topic_id),
+                }"
+                @click.capture="onDealClick(topic)"
+              >
+                <div class="deal-card__top">
+                  <span
+                    class="score-bubble"
+                    :class="{ positive: topic.score > 0, negative: topic.score < 0, neutral: topic.score === 0 }"
+                  >{{ topic.score > 0 ? `+${topic.score}` : topic.score }}</span>
+                  <button
+                    v-if="topic.Offer?.dealer_name"
+                    type="button"
+                    class="deal-table__dealer-button"
+                    :title="`Filter by ${topic.Offer.dealer_name}`"
+                    @click="filterByDealer(topic.Offer.dealer_name)"
+                  >{{ topic.Offer.dealer_name }}</button>
+                  <span
+                    v-if="columns.expires && dealExpiry(topic)"
+                    class="expiry-pill"
+                    :class="`expiry-pill--${dealExpiry(topic).urgency}`"
+                    :title="dealExpiry(topic).title"
+                  >{{ dealExpiry(topic).label }}</span>
+                  <span
+                    class="freshness-pill freshness-indicator"
+                    :class="`freshness-indicator--${freshnessStatus(topic).key}`"
+                    :title="freshnessStatus(topic).description"
+                  >{{ freshnessStatus(topic).label }}</span>
+                  <div class="deal-card__actions">
+                    <a
+                      v-if="topic.Offer?.url"
+                      :href="topic.Offer.url"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="table-icon-link"
+                      aria-label="Open offer"
+                    >
+                      <span class="material-symbols-outlined" aria-hidden="true">open_in_new</span>
+                    </a>
+                    <button
+                      type="button"
+                      class="table-icon-link table-action-button"
+                      :class="{ 'table-action-button--tracked': isDealTracked(topic.topic_id) }"
+                      :aria-label="isDealTracked(topic.topic_id) ? 'Edit follow-up' : 'Track for follow-up'"
+                      @click.stop="openTrackModal(topic)"
+                    >
+                      <span class="material-symbols-outlined" aria-hidden="true">{{ isDealTracked(topic.topic_id) ? 'bookmark_added' : 'bookmark_add' }}</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="table-icon-link table-action-button"
+                      :class="{ 'table-action-button--archived': isArchived(topic.topic_id) }"
+                      :aria-label="isArchived(topic.topic_id) ? 'Unarchive deal' : 'Archive deal'"
+                      :aria-pressed="isArchived(topic.topic_id)"
+                      @click.stop="toggleArchive(topic)"
+                    >
+                      <span class="material-symbols-outlined" aria-hidden="true">{{ isArchived(topic.topic_id) ? 'unarchive' : 'archive' }}</span>
+                    </button>
+                  </div>
+                </div>
+                <p class="deal-card__title">
+                  <span v-if="isHotDeal(topic)" class="hot-deal-icon" aria-label="Hot deal">🔥</span>
+                  <a
+                    :href="threadUrl(topic)"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="deal-title"
+                    v-html="highlightText(topic.title)"
+                  ></a>
+                </p>
+                <div v-if="columns.tags && visibleTags(topic.tags).length" class="deal-card__tags">
+                  <button
+                    v-for="tag in visibleTags(topic.tags)"
+                    :key="tag"
+                    type="button"
+                    class="tag-pill"
+                    :class="{ active: isTagActive(tag) }"
+                    :aria-pressed="isTagActive(tag)"
+                    @click="toggleTagFilter(tag)"
+                  >{{ tag }}</button>
+                </div>
+                <div class="deal-card__meta">
+                  <span>{{ formatCount(topic.total_replies) }} replies</span>
+                  <span>{{ formatCount(topic.total_views) }} views</span>
+                  <span v-if="columns.votes" :class="{ 'votes--controversial': getVoteBreakdown(topic).isControversial }">{{ getVoteBreakdown(topic).label }}</span>
+                  <span :title="`Posted ${formatDate(topic.post_time)}`">{{ formatDealAge(topic.post_time) }} old</span>
+                </div>
+              </li>
+            </ul>
+
             <div v-if="hasMoreDisplayedTopics" class="load-more-status">
               Showing {{ displayedTopics.length }} of {{ filteredTopics.length }} deals. Scroll for more.
             </div>
@@ -836,9 +1453,54 @@ export default {
         </div>
       </div>
     </div>
+
     <InfoOverlay :visible="infoOverlayVisible" @close="toggleInfoOverlay" />
+    <MerchantSheet
+      v-if="merchantSheetVisible"
+      v-model:search="merchantSearch"
+      :hidden-options="merchantHiddenOptions"
+      :visible-options="merchantVisibleOptions"
+      :hidden-count="prefs.hiddenMerchants.length"
+      @close="closeMerchantSheet"
+      @hide-merchant="hideMerchant"
+      @unhide-merchant="unhideMerchant"
+      @clear-hidden="clearHiddenMerchants"
+    />
+    <TrackDealModal
+      :visible="trackModalVisible"
+      :prefill="trackPrefill"
+      @close="closeTrackModal"
+      @save="saveTracked"
+    />
+    <TrackerDrawer
+      :visible="trackerVisible"
+      :items="trackedDeals"
+      :summary="trackedSummary"
+      :topics-by-id="topicsById"
+      :sync-status="syncStatus"
+      :sync-error="syncError"
+      @close="trackerVisible = false"
+      @add-manual="openManualTrack"
+      @edit="editTracked"
+      @mark-received="markReceived"
+      @snooze="snoozeTracked"
+      @delete="deleteTracked"
+      @sync-now="syncNow"
+    />
+    <SettingsPanel
+      :visible="settingsVisible"
+      :preferences="prefs"
+      :sync-token="syncToken"
+      :hidden-merchants-count="prefs.hiddenMerchants.length"
+      @close="settingsVisible = false"
+      @update:preferences="updatePreferences"
+      @update:sync-token="updateSyncToken"
+      @open-merchants="openMerchantSheetFromSettings"
+      @export-settings="exportSettings"
+      @import-settings="importSettings"
+    />
   </div>
-  </template>
+</template>
 
 <style scoped>
 .cards-wrapper {
@@ -847,10 +1509,7 @@ export default {
 
 .loading-overlay {
   position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
+  inset: 0;
   background-color: rgba(128, 128, 128, 0.3);
   display: flex;
   align-items: center;
@@ -922,12 +1581,14 @@ export default {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
 }
 
 /* Override filter-container's own flex sizing since wrapper owns the width */
 .filter-wrapper .filter-container {
   max-width: 100%;
   flex: unset;
+  flex-wrap: wrap;
 }
 
 .search-input--regex-error {
@@ -953,12 +1614,17 @@ export default {
   overflow: hidden;
 }
 
-/* Active state for the eye icon button when hide-seen is on */
-.icon-button.active {
-  color: var(--accent);
+.tracker-button {
+  position: relative;
 }
 
-.deal-row--seen {
+.feed-status-bar__notice {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.deal-row--seen,
+.deal-card.deal-row--seen {
   opacity: 0.4;
   transition: opacity 0.2s ease;
 }
@@ -967,5 +1633,4 @@ export default {
 .deal-row--seen:focus-within {
   opacity: 1;
 }
-
 </style>
