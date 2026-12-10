@@ -780,8 +780,20 @@ export default {
 
     // ── Seen & archive ────────────────────────────────────────────────
 
-    onDealClick(topic) {
+    onDealClick(topic, event) {
+      if (event && !event.target?.closest?.("a")) return;
       this.markSeen(topic.topic_id);
+    },
+
+    safeOfferUrl(topic) {
+      const raw = topic?.Offer?.url;
+      if (typeof raw !== "string" || !raw.trim()) return "";
+      try {
+        const parsed = new URL(raw);
+        return parsed.protocol === "http:" || parsed.protocol === "https:" ? raw : "";
+      } catch {
+        return "";
+      }
     },
 
     handleMarkAllSeen() {
@@ -810,7 +822,7 @@ export default {
         title: topic.title,
         dealer: topic.Offer?.dealer_name || "",
         thread_url: this.threadUrl(topic),
-        offer_url: topic.Offer?.url || "",
+        offer_url: this.safeOfferUrl(topic),
       };
       this.trackModalVisible = true;
     },
@@ -1228,7 +1240,7 @@ export default {
                       'deal-row--selected': selectedTopicId === String(topic.topic_id),
                     }"
                     :aria-selected="selectedTopicId === String(topic.topic_id) ? 'true' : undefined"
-                    @click.capture="onDealClick(topic)"
+                    @click.capture="onDealClick(topic, $event)"
                   >
                     <td class="deal-table__score">
                       <span
@@ -1309,8 +1321,8 @@ export default {
                           <span class="material-symbols-outlined" aria-hidden="true">forum</span>
                         </a>
                         <a
-                          v-if="topic.Offer?.url"
-                          :href="topic.Offer.url"
+                          v-if="safeOfferUrl(topic)"
+                          :href="safeOfferUrl(topic)"
                           target="_blank"
                           rel="noopener noreferrer"
                           class="table-icon-link"
@@ -1359,7 +1371,7 @@ export default {
                   'deal-row--archived': archived.has(String(topic.topic_id)),
                   'deal-row--selected': selectedTopicId === String(topic.topic_id),
                 }"
-                @click.capture="onDealClick(topic)"
+                @click.capture="onDealClick(topic, $event)"
               >
                 <div class="deal-card__top">
                   <span
@@ -1386,8 +1398,8 @@ export default {
                   >{{ freshnessStatus(topic).label }}</span>
                   <div class="deal-card__actions">
                     <a
-                      v-if="topic.Offer?.url"
-                      :href="topic.Offer.url"
+                      v-if="safeOfferUrl(topic)"
+                      :href="safeOfferUrl(topic)"
                       target="_blank"
                       rel="noopener noreferrer"
                       class="table-icon-link"
