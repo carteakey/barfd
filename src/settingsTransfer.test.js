@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { PINNED_DEALS_STORAGE_KEY } from "./composables/usePinnedDeals.js";
 import { TRACKED_DEALS_STORAGE_KEY } from "./composables/useTrackedDeals.js";
 
 import {
@@ -28,7 +29,7 @@ describe("settings transfer", () => {
     });
 
     expect(JSON.parse(exportLocalStorageSettings(storage))).toEqual({
-      version: 2,
+      version: 3,
       settings: {
         sortMethod: "score",
         theme: "dark",
@@ -36,6 +37,7 @@ describe("settings transfer", () => {
         "rfd-seen-deals": '{"123":123456}',
       },
       trackedDeals: [],
+      pinnedDeals: [],
     });
   });
 
@@ -64,8 +66,9 @@ describe("settings transfer", () => {
     const before = SETTINGS_STORAGE_KEYS.map((key) => storage.getItem(key));
 
     expect(importLocalStorageSettings('{"version":1,"settings":{"theme":true}}', storage)).toBe(false);
-    expect(importLocalStorageSettings('{"version":3,"settings":{}}', storage)).toBe(false);
+    expect(importLocalStorageSettings('{"version":4,"settings":{}}', storage)).toBe(false);
     expect(importLocalStorageSettings('{"version":2,"settings":{},"trackedDeals":{}}', storage)).toBe(false);
+    expect(importLocalStorageSettings('{"version":3,"settings":{},"pinnedDeals":{}}', storage)).toBe(false);
     expect(importLocalStorageSettings("not json", storage)).toBe(false);
     expect(importLocalStorageSettings('{"version":2,"settings":[]}', storage)).toBe(false);
     expect(SETTINGS_STORAGE_KEYS.map((key) => storage.getItem(key))).toEqual(before);
@@ -149,5 +152,42 @@ describe("settings transfer", () => {
 
     expect(storage.getItem("barfd-sync-token")).toBe("mine");
     expect(storage.getItem("rfd-fyi-ui")).not.toContain("theirs");
+  });
+
+  const pin = {
+    topic_id: "101",
+    title: "Samsung 990 Pro 2TB SSD",
+    dealer: "Amazon",
+    thread_url: "https://forums.redflagdeals.com/samsung-101/",
+    score: 42,
+    pinned_at: "2026-12-10T10:00:00.000Z",
+    updated_at: "2026-12-10T10:00:00.000Z",
+  };
+
+  it("round-trips pinned deals through a version 3 export and keeps pins on version 2 restore", () => {
+    const source = createMemoryStorage({
+      theme: "dark",
+      [PINNED_DEALS_STORAGE_KEY]: JSON.stringify([pin]),
+    });
+    const target = createMemoryStorage({ [PINNED_DEALS_STORAGE_KEY]: "[]" });
+
+    expect(importLocalStorageSettings(exportLocalStorageSettings(source), target)).toBe(true);
+    expect(JSON.parse(target.getItem(PINNED_DEALS_STORAGE_KEY))).toEqual([pin]);
+
+    // A version 2 backup predates pinnedDeals and leaves them untouched.
+    expect(importLocalStorageSettings({ version: 2, settings: { theme: "light" }, trackedDeals: [] }, target)).toBe(true);
+    expect(JSON.parse(target.getItem(PINNED_DEALS_STORAGE_KEY))).toEqual([pin]);
+
+    // A version 3 backup with empty pinnedDeals clears them, and invalid entries are dropped.
+    expect(importLocalStorageSettings({ version: 3, settings: {}, trackedDeals: [], pinnedDeals: [] }, target)).toBe(true);
+    expect(target.getItem(PINNED_DEALS_STORAGE_KEY)).toBeNull();
+
+    expect(importLocalStorageSettings({
+      version: 3,
+      settings: {},
+      trackedDeals: [],
+      pinnedDeals: [{ title: "no id" }, pin, "junk"],
+    }, target)).toBe(true);
+    expect(JSON.parse(target.getItem(PINNED_DEALS_STORAGE_KEY))).toEqual([pin]);
   });
 });

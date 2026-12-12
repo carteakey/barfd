@@ -10,6 +10,7 @@ export const DEFAULT_UI_PREFERENCES = {
   layoutWidth: "fluid",
   columns: { expires: true, tags: true, votes: true },
   showMcpInHeader: false,
+  archiveOnTrack: true,
   syncToken: "",
 };
 
@@ -29,6 +30,7 @@ export const SORT_METHOD_KEYS = [
   "post_time",
   "thread_start",
   "score",
+  "buzzing",
   "replies",
   "views",
 ];
@@ -71,6 +73,9 @@ function normalizeFromPartial(partial) {
   const showMcpInHeader = typeof p.showMcpInHeader === "boolean"
     ? p.showMcpInHeader
     : DEFAULT_UI_PREFERENCES.showMcpInHeader;
+  const archiveOnTrack = typeof p.archiveOnTrack === "boolean"
+    ? p.archiveOnTrack
+    : DEFAULT_UI_PREFERENCES.archiveOnTrack;
   const syncToken = typeof p.syncToken === "string" ? p.syncToken.trim() : "";
   return {
     sortMethod,
@@ -81,6 +86,7 @@ function normalizeFromPartial(partial) {
     layoutWidth,
     columns,
     showMcpInHeader,
+    archiveOnTrack,
     syncToken,
   };
 }

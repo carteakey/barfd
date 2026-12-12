@@ -81,7 +81,7 @@ export default defineConfig({
     // `npm run serve` gets hot reload with real Functions, /mcp and /api/tracker.
     // VITE_API_ORIGIN is the older name for the same setting.
     proxy: Object.fromEntries(
-      ["/mcp", "/api", "/topics.json", "/enrichment.json", "/health.json", "/html"].map((path) => [
+      ["/mcp", "/api", "/topics.json", "/enrichment.json", "/activity.json", "/health.json", "/html"].map((path) => [
         path,
         { target: apiProxyTarget, changeOrigin: true },
       ]),

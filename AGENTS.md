@@ -4,19 +4,21 @@ Compact, actionable rules for automated agents and contributors.
 
 - Production / build notes:
   - Cloudflare Pages serves the Vite/Vue `dist/` output.
-  - Pages Functions in `functions/` serve `/topics.json`, `/enrichment.json`, `/html`, `/health.json`, `/mcp`, `/api/tracker`, `/admin/refresh`, and `/admin/enrich` from Cloudflare KV.
+  - Pages Functions in `functions/` serve `/topics.json`, `/enrichment.json`, `/activity.json`, `/html`, `/health.json`, `/mcp`, `/api/tracker`, `/api/pins`, `/admin/refresh`, and `/admin/enrich` from Cloudflare KV.
   - The scheduled Worker in `worker/` refreshes RedFlagDeals topics into KV every 10 minutes.
   - `docker-compose.yml` runs the Pages app and a local refresh loop with persistent Wrangler KV state.
   - `wrangler.toml` configures Pages; `worker/wrangler.toml` configures the scheduled Worker.
 
 - barfd ("Better Alternative RFD") is a fork of `davegallant/rfd-fyi`; the standalone `carteakey/rfd-mcp` server was merged in as the `/mcp` Pages Function. The Cloudflare project, Worker, and KV names still say `rfd-fyi` — renaming them is a deployment change, not a rebrand edit.
 
-- MCP endpoint and follow-up tracker:
+- MCP endpoint, pinned deals, and follow-up tracker:
   - `functions/mcp.ts` is the Streamable HTTP entry point: `POST` JSON-RPC, `GET` discovery metadata, `OPTIONS` CORS. It returns `404` when `MCP_ENABLED` is `false`/`0`, and is on when the variable is unset.
   - `functions/_shared/mcp/protocol.ts` owns JSON-RPC dispatch, argument validation, and `isBearerAuthorized` (constant-time compare against `MCP_AUTH_TOKEN`). `tools.ts` defines every tool; a tool with `personal: true` is hidden from `tools/list` and refused at call time without the bearer token. `monitors.ts` stores saved searches under the `barfd:monitors:v1` KV key. `mcp.test.ts` covers all three.
-  - Public tools only read `topics.json` and `enrichment.json`. Regex search is limited to authenticated callers and unauthenticated queries are matched literally, because a user-supplied regex is a ReDoS surface — keep that gate when adding search options.
-  - `functions/_shared/tracker.ts` is the single tracked-deal model (normalize, create, update, merge by id with newer `updated_at` winning, `MAX_TRACKED_DEALS`) stored under `barfd:tracker:v1`. Both `functions/api/tracker.ts` (REST: `GET`/`PUT`/`POST`/`PATCH`/`DELETE`) and the MCP tracker tools use it, so the web UI and MCP clients see one list.
-  - `/api/tracker` reuses `MCP_AUTH_TOKEN` as its bearer secret. It answers `501` (`syncAvailable: false`) when no token is configured and `401` (`syncAvailable: true`) on a bad token; the frontend relies on that distinction to fall back to local-only.
+  - Public tools only read `topics.json`, `enrichment.json`, and `activity.json` (used for `sort: "buzzing"`). Regex search is limited to authenticated callers and unauthenticated queries are matched literally, because a user-supplied regex is a ReDoS surface — keep that gate when adding search options.
+  - `functions/_shared/activity.ts` computes rolling 3-hour per-topic reply deltas during `refreshTopics()` and stores them under `activity.json` (served publicly at `/activity.json`), keeping `/topics.json` strictly untouched.
+  - `functions/_shared/tracker.ts` is the single tracked/used-deal model (normalize, create, update, merge by id with newer `updated_at` winning, `MAX_TRACKED_DEALS`, statuses including `"used"` and optional `spent_amount`) stored under `barfd:tracker:v1`. Both `functions/api/tracker.ts` (REST: `GET`/`PUT`/`POST`/`PATCH`/`DELETE`) and the MCP tracker tools (`track_deal`, `log_used_deal`, `list_tracked_deals`, `update_tracked_deal`, `delete_tracked_deal`) use it, so the web UI and MCP clients see one list.
+  - `functions/_shared/pins.ts` is the single pinned-deal snapshot model (keyed by `topic_id`, merge by `updated_at`, `MAX_PINNED_DEALS`) stored under `barfd:pins:v1`. Both `functions/api/pins.ts` (`GET`/`PUT`/`POST`/`DELETE`) and the MCP pin tools (`pin_deal`, `list_pinned_deals`, `unpin_deal`) use it, and `src/composables/usePinnedDeals.js` mirrors `useTrackedDeals.js` with `barfd-pinned-deals-v1` + `barfd-pinned-deals-deleted-v1` tombstones.
+  - `/api/tracker` and `/api/pins` reuse `MCP_AUTH_TOKEN` as their bearer secret. Both answer `501` (`syncAvailable: false`) when no token is configured and `401` (`syncAvailable: true`) on a bad token; the frontend relies on that distinction to fall back to local-only.
   - `src/composables/useTrackedDeals.js` is the client side: `localStorage` (`barfd-tracked-deals-v1`) is the source of truth, deletions are kept as tombstones (`barfd-tracked-deals-deleted-v1`) until the server confirms them, sync is opt-in via the token stored by `src/preferences.js`, and `.ics` export is generated in the browser.
   - All of these share the one `TOPICS_KV` binding. Never log `MCP_AUTH_TOKEN`; `docker/start-pages.sh` binds it only when it is non-empty.
 
@@ -25,9 +27,9 @@ Compact, actionable rules for automated agents and contributors.
   - `REFRESH_SECRET` optionally protects manual refresh endpoints.
   - `RFD_BASE_URL` and `REDIRECTS_URL` can override fetch targets for the Worker/Functions.
   - `RFD_HOST`, `RFD_PORT`, `RFD_REFRESH_SECRET`, and `RFD_REFRESH_INTERVAL_SECONDS` configure the self-hosted Compose deployment.
-  - `MCP_ENABLED` (default on) and `MCP_AUTH_TOKEN` (optional; unlocks personal MCP tools and `/api/tracker` sync) are Pages bindings, passed through by `docker-compose.yml` and `docker/start-pages.sh`.
+  - `MCP_ENABLED` (default on) and `MCP_AUTH_TOKEN` (optional; unlocks personal MCP tools, `/api/tracker` sync, and `/api/pins` sync) are Pages bindings, passed through by `docker-compose.yml` and `docker/start-pages.sh`.
   - `VITE_UMAMI_URL` and `VITE_UMAMI_WEBSITE_ID` inject Umami analytics at build time only when both are set; `vite.config.mjs` then also adds that origin to the CSP in `dist/_headers`.
-  - `VITE_API_PROXY_TARGET` (legacy alias `VITE_API_ORIGIN`) points the Vite dev proxy for `/mcp`, `/api`, `/topics.json`, `/enrichment.json`, `/health.json`, and `/html`; it defaults to `http://127.0.0.1:8788` (`npm run pages:dev`).
+  - `VITE_API_PROXY_TARGET` (legacy alias `VITE_API_ORIGIN`) points the Vite dev proxy for `/mcp`, `/api`, `/topics.json`, `/enrichment.json`, `/activity.json`, `/health.json`, and `/html`; it defaults to `http://127.0.0.1:8788` (`npm run pages:dev`).
   - `VERSION` is read by Vite at build time and injected as `__APP_VERSION__`. Updating `VERSION` requires rebuilding the frontend to take effect.
 
 - Cloudflare behavior and gotchas an agent might miss:

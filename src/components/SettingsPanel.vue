@@ -297,7 +297,7 @@ export default {
           MCP / AI access
         </h2>
         <p class="section-description">
-          Connect an AI assistant to live deals, search, and your follow-up tracker.
+          Connect an AI assistant to live deals, search, pins, and your follow-up tracker.
         </p>
 
         <div class="url-row">
@@ -368,7 +368,7 @@ export default {
             </button>
           </span>
           <span class="field__hint">
-            Unlocks KV-synced monitors and deal-tracker sync across your devices. Stored only in
+            Unlocks KV-synced monitors, pinned deals, and deal-tracker sync across your devices. Stored only in
             this browser and never included in settings backups.
           </span>
         </label>
@@ -434,7 +434,7 @@ export default {
           Backup &amp; restore
         </h2>
         <p class="section-description">
-          Export your display preferences, hidden merchants, seen deals, and tracked deals to a
+          Export your display preferences, hidden merchants, seen deals, pinned deals, and tracked deals to a
           JSON file, or restore a backup. Your personal token is never exported.
         </p>
         <div class="actions-row">

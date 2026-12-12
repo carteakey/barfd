@@ -83,6 +83,7 @@ function installFetch(overrides = {}) {
     }
     if (url.startsWith("/topics.json")) return jsonResponse(TOPICS);
     if (url.startsWith("/enrichment.json")) return jsonResponse(ENRICHMENT);
+    if (url.startsWith("/activity.json")) return jsonResponse({ updated_at: null, window_minutes: 0, topics: {} });
     if (url.startsWith("/health.json")) {
       return jsonResponse({ ok: true, refreshed: 3, stored: 3, completed_at: iso(-5 * 60 * 1000) });
     }
@@ -154,14 +155,14 @@ afterEach(() => {
 });
 
 describe("App desktop table", () => {
-  it("renders the 4-slot links grid, expiry, tags, votes, and status", async () => {
+  it("renders the 5-slot links grid, expiry, tags, votes, and status", async () => {
     installFetch();
     await mountApp();
 
     const rows = root.querySelectorAll("tbody .deal-row");
     expect(rows).toHaveLength(3);
     for (const row of rows) {
-      expect(row.querySelector(".deal-table__links-grid").children).toHaveLength(4);
+      expect(row.querySelector(".deal-table__links-grid").children).toHaveLength(5);
     }
     // Costco has no offer URL, so the second slot is a placeholder.
     expect(rowById(102).querySelector(".deal-table__links-grid").children[1].classList.contains("table-icon-slot")).toBe(true);
@@ -259,7 +260,7 @@ describe("App mobile cards", () => {
     expect(first.querySelector(".freshness-pill")).not.toBeNull();
     expect([...first.querySelectorAll(".deal-card__tags .tag-pill")].map((el) => el.textContent)).toEqual(["telecom"]);
     const labels = [...first.querySelectorAll(".deal-card__actions [aria-label]")].map((el) => el.getAttribute("aria-label"));
-    expect(labels).toEqual(["Open offer", "Track for follow-up", "Archive deal"]);
+    expect(labels).toEqual(["Open offer", "Pin deal", "Log or track deal", "Archive deal"]);
   });
 
   it("archives from a card", async () => {
@@ -292,17 +293,73 @@ describe("App mobile cards", () => {
 });
 
 describe("App tracker flow", () => {
-  it("tracks a deal from its row and shows it in the drawer with a due badge", async () => {
+  it("logs a used deal with spent and saved amounts and auto-archives it from the feed", async () => {
     installFetch();
     await mountApp();
 
-    rowById(101).querySelector('[aria-label="Track for follow-up"]').click();
+    // Pin 102 first to verify logging + archiving also unpins it
+    rowById(102).querySelector('[aria-label="Pin deal"]').click();
+    await flush();
+    expect(root.querySelector(".pinned-filter-button .badge-pinned").textContent).toBe("1");
+
+    rowById(102).querySelector('[aria-label="Log or track deal"]').click();
     await flush();
     const modal = root.querySelector("dialog.track-modal");
     expect(modal.open).toBe(true);
-    expect(modal.querySelector("input[type=text]").value).toBe(TOPICS[0].title);
+    expect(modal.querySelector(".deal-preview__title").textContent).toBe(TOPICS[1].title);
+    expect(modal.querySelector(".check-row").textContent).toContain("Archive & unpin from feed");
 
-    const reward = [...modal.querySelectorAll("input[type=text]")].find((el) => el.placeholder === "$75 bill credit");
+    const [spentInput, savedInput] = modal.querySelectorAll('.field-row input[type="text"]');
+    spentInput.value = "120";
+    spentInput.dispatchEvent(new Event("input"));
+    savedInput.value = "35";
+    savedInput.dispatchEvent(new Event("input"));
+    await flush();
+    modal.querySelector("form").dispatchEvent(new Event("submit", { cancelable: true }));
+    await flush();
+
+    expect(modal.open).toBe(false);
+    // Archived & unpinned from feed in one shot
+    expect(rowById(102)).toBeNull();
+    expect(JSON.parse(localStorage.getItem("rfd-archived-deals"))).toEqual(["102"]);
+    expect(localStorage.getItem("barfd-pinned-deals-v1")).toBeNull();
+
+    const stored = JSON.parse(localStorage.getItem("barfd-tracked-deals-v1"));
+    expect(stored).toHaveLength(1);
+    expect(stored[0]).toMatchObject({
+      topic_id: "102",
+      status: "used",
+      spent_amount: 120,
+      expected_amount: 35,
+    });
+
+    // Open My deals drawer: Saved & Spent totals reflect the logged deal
+    root.querySelector(".tracker-button").click();
+    await flush();
+    const drawer = root.querySelector("dialog.tracker-drawer");
+    expect(drawer.open).toBe(true);
+    expect(drawer.textContent).toContain("$35.00");
+    expect(drawer.textContent).toContain("$120.00");
+    expect(drawer.querySelector(".tracker-card__title").textContent).toBe(TOPICS[1].title);
+  });
+
+  it("tracks a deal for follow-up from its row and shows it in the drawer with a due badge", async () => {
+    installFetch();
+    await mountApp();
+
+    rowById(101).querySelector('[aria-label="Log or track deal"]').click();
+    await flush();
+    const modal = root.querySelector("dialog.track-modal");
+    expect(modal.open).toBe(true);
+
+    // Switch to Follow up mode and keep it in the feed (uncheck Archive)
+    [...modal.querySelectorAll(".mode-switch__btn")].find((el) => el.textContent.includes("Follow up")).click();
+    const archiveCheck = modal.querySelector('.check-row input[type="checkbox"]');
+    archiveCheck.checked = false;
+    archiveCheck.dispatchEvent(new Event("change"));
+    await flush();
+
+    const reward = [...modal.querySelectorAll('input[type="text"]')].find((el) => el.placeholder.includes("$75"));
     reward.value = "$75 bill credit";
     reward.dispatchEvent(new Event("input"));
     const followUp = modal.querySelector('.chip-row input[type="date"]');
@@ -323,6 +380,7 @@ describe("App tracker flow", () => {
       offer_url: "https://rogers.example/offer",
     });
     expect(rowById(101).querySelector(".table-action-button--tracked")).not.toBeNull();
+    expect(JSON.parse(localStorage.getItem("rfd-fyi-ui")).archiveOnTrack).toBe(false);
 
     const badge = root.querySelector(".tracker-button .header-badge.badge-due");
     expect(badge.textContent).toBe("1");
@@ -359,11 +417,46 @@ describe("App tracker flow", () => {
     }]));
     await mountApp();
 
-    rowById(102).querySelector('[aria-label="Edit follow-up"]').click();
+    rowById(102).querySelector('[aria-label="Edit logged deal"]').click();
     await flush();
     const modal = root.querySelector("dialog.track-modal");
-    expect(modal.querySelector("#track-modal-title").textContent).toContain("Edit tracked deal");
-    expect(modal.querySelector("input[type=text]").value).toBe("Costco membership rebate");
+    expect(modal.querySelector("#track-modal-title").textContent).toContain("Edit deal");
+    expect(modal.querySelector('input[type="text"]').value).toBe("Costco membership rebate");
+  });
+});
+
+describe("App Hot discussion status & Buzzing sort", () => {
+  it("shows Hot status with recent reply delta, filters via Hot now pill, and sorts by Buzzing", async () => {
+    installFetch({
+      "/activity.json": () => jsonResponse({
+        updated_at: iso(-2 * 60 * 1000),
+        window_minutes: 60,
+        topics: {
+          101: { replies_recent: 24, replies_last: 12, replies_per_hour: 24 },
+        },
+      }),
+    });
+    await mountApp();
+    await vi.waitFor(() => expect(rowById(101).querySelector(".freshness-indicator--hot")).not.toBeNull());
+
+    expect(rowById(101).querySelector(".deal-table__status").textContent).toContain("Hot");
+    expect(rowById(101).querySelector(".deal-table__status").textContent).toContain("+24");
+    expect(rowById(102).querySelector(".freshness-indicator--hot")).toBeNull();
+
+    const hotPill = root.querySelector(".feed-status-bar__action--hot");
+    expect(hotPill.textContent).toContain("Hot now (1)");
+    hotPill.click();
+    await flush();
+    expect([...root.querySelectorAll("tbody .deal-row")].map((row) => row.dataset.topicId)).toEqual(["101"]);
+
+    // Turn off Hot filter and sort by Buzzing
+    hotPill.click();
+    await flush();
+    const select = root.querySelector("select.feed-status-bar__sort");
+    select.value = "buzzing";
+    select.dispatchEvent(new Event("change"));
+    await flush();
+    expect([...root.querySelectorAll("tbody .deal-row")].map((row) => row.dataset.topicId)[0]).toBe("101");
   });
 });
 
@@ -371,6 +464,7 @@ describe("App settings", () => {
   it("updates layout width, columns, and the sync token", async () => {
     const fetchMock = installFetch({
       "/api/tracker": () => jsonResponse({ items: [], syncAvailable: true }),
+      "/api/pins": () => jsonResponse({ items: [], syncAvailable: true }),
     });
     await mountApp();
 
@@ -399,6 +493,7 @@ describe("App settings", () => {
     expect(localStorage.getItem("barfd-sync-token")).toBe("my-token");
     expect(localStorage.getItem("rfd-fyi-ui")).not.toContain("my-token");
     await vi.waitFor(() => expect(fetchMock.mock.calls.some(([url]) => String(url) === "/api/tracker")).toBe(true));
+    await vi.waitFor(() => expect(fetchMock.mock.calls.some(([url]) => String(url) === "/api/pins")).toBe(true));
   });
 
   it("opens the merchant sheet from settings", async () => {
@@ -497,6 +592,105 @@ describe("App keyboard shortcuts", () => {
   it("documents exactly the shortcuts App handles", async () => {
     const overlay = await import("./components/InfoOverlay.vue?raw").then((mod) => mod.default);
     const documented = new Set([...overlay.matchAll(/<kbd>([^<]+)<\/kbd>/g)].map((match) => match[1]));
-    expect(documented).toEqual(new Set(["/", "j", "k", "o", "Enter", "t", "a", "b", "?", "r", "s", "h", "m", "Esc"]));
+    expect(documented).toEqual(new Set(["/", "j", "k", "o", "Enter", "p", "P", "t", "a", "b", "?", "r", "s", "h", "m", "Esc"]));
+  });
+});
+
+describe("App pinned deals", () => {
+  it("pins a deal to the top, shows the header count badge, and survives Hide seen", async () => {
+    installFetch();
+    await mountApp();
+
+    // Initially sorted by score: 101 (+40), 102 (+12), 103 (+5)
+    expect([...root.querySelectorAll("tbody .deal-row")].map((row) => row.dataset.topicId)).toEqual(["101", "102", "103"]);
+
+    // Pin the lowest-scored deal (103)
+    rowById(103).querySelector('[aria-label="Pin deal"]').click();
+    await flush();
+
+    // Floats to the top with pinned classes and separator before unpinned rows
+    expect([...root.querySelectorAll("tbody .deal-row")].map((row) => row.dataset.topicId)).toEqual(["103", "101", "102"]);
+    expect(rowById(103).classList.contains("deal-row--pinned")).toBe(true);
+    expect(rowById(103).classList.contains("deal-row--pinned-last")).toBe(true);
+    expect(root.querySelector(".pinned-filter-button .badge-pinned").textContent).toBe("1");
+
+    const stored = JSON.parse(localStorage.getItem("barfd-pinned-deals-v1"));
+    expect(stored).toHaveLength(1);
+    expect(stored[0]).toMatchObject({
+      topic_id: "103",
+      title: "Amazon Echo Dot half price",
+      dealer: "Amazon",
+      score: 5,
+      thread_url: "https://forums.redflagdeals.com/amazon-103/",
+      offer_url: "https://amazon.example/dot",
+    });
+
+    // Click deal thread to mark seen, then enable Hide seen: pinned deal stays visible
+    rowById(103).querySelector(".deal-title").click();
+    rowById(101).querySelector(".deal-title").click();
+    press("h");
+    await flush();
+    expect([...root.querySelectorAll("tbody .deal-row")].map((row) => row.dataset.topicId)).toEqual(["103", "102"]);
+
+    // Archiving a pinned deal unpins it
+    rowById(103).querySelector('[aria-label="Archive deal"]').click();
+    await flush();
+    expect(rowById(103)).toBeNull();
+    expect(localStorage.getItem("barfd-pinned-deals-v1")).toBeNull();
+    expect(root.querySelector(".pinned-filter-button .badge-pinned")).toBeNull();
+  });
+
+  it("filters to Pinned only from header or Shift+P, renders off-feed snapshots, and confirms Unpin all", async () => {
+    installFetch();
+    localStorage.setItem("barfd-pinned-deals-v1", JSON.stringify([{
+      topic_id: "999",
+      title: "Aged-off GPU deal",
+      dealer: "Memory Express",
+      thread_url: "https://forums.redflagdeals.com/gpu-999/",
+      score: 88,
+      pinned_at: iso(-2 * DAY),
+      updated_at: iso(-2 * DAY),
+    }]));
+    await mountApp();
+
+    // Off-feed pinned snapshot appears at the top without Invalid Date or NaN
+    expect([...root.querySelectorAll("tbody .deal-row")].map((row) => row.dataset.topicId)).toEqual(["999", "101", "102", "103"]);
+    const offFeedRow = rowById(999);
+    expect(offFeedRow.classList.contains("deal-row--off-feed")).toBe(true);
+    expect(offFeedRow.textContent).toContain("Off feed");
+    expect(offFeedRow.textContent).not.toContain("Invalid Date");
+    expect(offFeedRow.textContent).not.toContain("NaN");
+
+    // Pin a live deal via keyboard shortcut p
+    press("j"); // selects 999
+    press("j"); // selects 101
+    press("p"); // pins 101
+    await flush();
+    // Live pinned (101) leads, then off-feed snapshot (999), then unpinned
+    expect([...root.querySelectorAll("tbody .deal-row")].map((row) => row.dataset.topicId)).toEqual(["101", "999", "102", "103"]);
+
+    // Toggle Pinned-only view via header button
+    root.querySelector(".pinned-filter-button").click();
+    await flush();
+    expect([...root.querySelectorAll("tbody .deal-row")].map((row) => row.dataset.topicId)).toEqual(["101", "999"]);
+    expect(root.querySelector(".feed-status-bar__summary").textContent).toContain("Showing 2 of 2 pinned deals");
+
+    // Two-click Unpin all
+    const unpinAll = root.querySelector(".feed-status-bar__action--unpin");
+    expect(unpinAll.textContent.trim()).toBe("Unpin all");
+    unpinAll.click();
+    await flush();
+    expect(unpinAll.textContent.trim()).toBe("Confirm unpin all");
+    expect(root.querySelectorAll("tbody .deal-row")).toHaveLength(2);
+
+    unpinAll.click();
+    await flush();
+    expect(root.querySelectorAll("tbody .deal-row")).toHaveLength(0);
+    expect(root.querySelector(".empty-state").textContent).toContain("No pinned deals yet");
+
+    // Shift+P returns to all deals
+    press("P");
+    await flush();
+    expect(root.querySelectorAll("tbody .deal-row")).toHaveLength(3);
   });
 });

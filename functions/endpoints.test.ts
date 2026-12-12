@@ -5,6 +5,7 @@ import {
   TAG_VOCABULARY,
   VOCABULARY_VERSION,
 } from "./_shared/enrichment";
+import { onRequestGet as getActivityJson } from "./activity.json";
 import { onRequestPost as postEnrich } from "./admin/enrich";
 import { onRequestGet as getEnrichmentJson } from "./enrichment.json";
 import { onRequestGet as getHealthJson } from "./health.json";
@@ -369,10 +370,38 @@ describe("admin/enrich function", () => {
   });
 });
 
+describe("activity.json function", () => {
+  it("serves public activity metrics without internal samples", async () => {
+    const stored = JSON.stringify({
+      updated_at: "2026-12-12T12:00:00.000Z",
+      window_minutes: 60,
+      samples: [{ at: "2026-12-12T12:00:00.000Z", deltas: { 42: 14 } }],
+      topics: { 42: { replies_recent: 14, replies_last: 14, replies_per_hour: 14 } },
+    });
+    const { env } = envWithStore({ "activity.json": stored });
+
+    const response = await getActivityJson({ env });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("public, max-age=30");
+    await expect(response.json()).resolves.toEqual({
+      updated_at: "2026-12-12T12:00:00.000Z",
+      window_minutes: 60,
+      topics: { 42: { replies_recent: 14, replies_last: 14, replies_per_hour: 14 } },
+    });
+  });
+
+  it("serves an empty activity document when KV has none", async () => {
+    const { env } = envWithStore();
+    const response = await getActivityJson({ env });
+    await expect(response.json()).resolves.toEqual({ updated_at: null, window_minutes: 0, topics: {} });
+  });
+});
+
 describe.each([
-  ["topics", getTopicsJson],
-  ["enrichment", getEnrichmentJson],
-])("conditional %s responses", (_name, get) => {
+  ["topics", getTopicsJson, JSON.stringify([topic({ topic_id: 1 })])],
+  ["enrichment", getEnrichmentJson, JSON.stringify({ topics: { 1: { tags: ["gaming"], vv: 1 } } })],
+  ["activity", getActivityJson, JSON.stringify({ updated_at: "2026-12-12T12:00:00Z", window_minutes: 30, topics: { 1: { replies_recent: 9, replies_last: 9, replies_per_hour: 18 } } })],
+])("conditional %s responses", (_name, get, updatedPayload) => {
   it("returns a bodyless 304 for a matching validator, including weak validators in a list", async () => {
     const env = envWithTopics(null);
     const initial = await get({ env });
@@ -391,7 +420,7 @@ describe.each([
   it("returns a new representation when the data changes", async () => {
     const env = envWithTopics(null);
     const initial = await get({ env });
-    env.TOPICS_KV.get.mockResolvedValue(JSON.stringify({ topics: { 1: { tags: ["gaming"], vv: 1 } } }));
+    env.TOPICS_KV.get.mockResolvedValue(updatedPayload);
     const response = await get({ env, request: new Request("https://example.com/feed", {
       headers: { "if-none-match": initial.headers.get("etag") ?? "missing" },
     }) });

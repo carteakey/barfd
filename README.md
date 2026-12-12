@@ -4,7 +4,7 @@
 
 It is a fork of [`davegallant/rfd-fyi`](https://github.com/davegallant/rfd-fyi), and the standalone MCP server that used to live in `carteakey/rfd-mcp` has been merged into this repository as the `/mcp` Pages Function.
 
-The frontend is a Vite/Vue 3 app. Cloudflare Pages serves the static output, Pages Functions serve `/topics.json`, `/enrichment.json`, `/html`, `/health.json`, `/mcp`, `/api/tracker`, `/admin/refresh`, and `/admin/enrich` from Cloudflare KV, and a scheduled Cloudflare Worker refreshes cached topics to avoid excessive requests to RedFlagDeals itself.
+The frontend is a Vite/Vue 3 app. Cloudflare Pages serves the static output, Pages Functions serve `/topics.json`, `/enrichment.json`, `/activity.json`, `/html`, `/health.json`, `/mcp`, `/api/tracker`, `/api/pins`, `/admin/refresh`, and `/admin/enrich` from Cloudflare KV, and a scheduled Cloudflare Worker refreshes cached topics to avoid excessive requests to RedFlagDeals itself.
 
 ## Features
 
@@ -12,11 +12,16 @@ The frontend is a Vite/Vue 3 app. Cloudflare Pages serves the static output, Pag
 
 - **Desktop:** a dense, sortable table that fills wide screens (fluid by default; *wide* and *compact* widths in Settings). Optional `Expires`, `Tags` and `Votes` columns, plus a `Track` action in the links column, appear progressively as the window gets wider and drop out as it narrows, so the table never scrolls sideways on a laptop.
 - **Mobile (≤768px):** each deal is a card with score, retailer, freshness and expiry, a wrapping title, tags, and compact stats, with no horizontal scrolling down to 320px.
-- **Keyboard:** `/` filter, `j`/`k` move the selection, `o` open, `t` track, `a` archive, `b` tracker, `?` help.
+- **Hot / Buzzing right now:** the scheduled refresh tracks rolling 3-hour reply velocity into `/activity.json` (with an instant velocity heuristic fallback). Actively discussed deals show a **Hot** status badge (with recent reply burst, e.g. `+24`), can be filtered with the **Hot now** status-bar pill, and can be ranked first with **Sort: Buzzing**.
+- **Keyboard:** `/` filter, `j`/`k` move the selection, `o` open, `p` pin/unpin, `P` pinned-only view, `t` log/track, `a` archive, `b` My deals, `?` help.
 
-### Deal follow-up tracker
+### Pinned deals
 
-Track deals you are waiting on — cashback, sign-up bonuses, bill credits, rebates, gift-card bonuses, trials to cancel, price matches — with an expected value, a follow-up date and a deadline. The Tracker button shows a badge when follow-ups are due.
+Pin interesting deals in one click (or press `p`) to keep them highlighted at the top of the feed, immune to **Hide seen**, and filterable via the header pin button (`P`). Each pin stores a lightweight snapshot (`barfd-pinned-deals-v1`) so deals remain clickable as an **Off feed** row even after they age off `/topics.json`. When `MCP_AUTH_TOKEN` is configured, pins sync across devices via `/api/pins` and are available to the MCP pin tools.
+
+### My deals & follow-up tracker
+
+Log deals you bought/used in two seconds — enter optional **Spent ($)** and **Saved ($)** and auto-archive (and unpin) from the feed in one shot — or switch to **Follow up** for cashback, sign-up bonuses, bill credits, rebates, gift-card bonuses, trials to cancel, and price matches. The **My deals** drawer (`b`) shows **Due**, **Waiting ($)**, **Saved ($)**, and **Spent ($)** totals across All time, This month, or This year.
 
 - **Local by default:** the list lives in your browser's `localStorage` (`barfd-tracked-deals-v1`) and works with no server configuration.
 - **Optional sync:** when the server has `MCP_AUTH_TOKEN` set, paste the same token into Settings and the list is merged with `/api/tracker` in KV, so it follows you across devices and is visible to the MCP tracker tools.
@@ -30,7 +35,8 @@ barfd speaks MCP over **Streamable HTTP** at `/mcp` (JSON-RPC over `POST`; `GET 
 | --- | --- | --- |
 | `search_deals`, `get_deal`, `list_top_dealers`, `deal_stats` | Public, read-only | Search and inspect current deals, filter by text, retailer, tag, freshness and score |
 | `monitor_search`, `check_monitors`, `list_monitors`, `delete_monitor` | Bearer token | Saved searches you can re-check for new matches |
-| `track_deal`, `list_tracked_deals`, `update_tracked_deal`, `delete_tracked_deal` | Bearer token | Read and edit the follow-up tracker |
+| `track_deal`, `log_used_deal`, `list_tracked_deals`, `update_tracked_deal`, `delete_tracked_deal` | Bearer token | Log used deals (spent/saved) and manage follow-ups |
+| `pin_deal`, `list_pinned_deals`, `unpin_deal` | Bearer token | Pin, list, and unpin deals shared with the web UI |
 
 Personal tools are only listed, and only run, for requests carrying `Authorization: Bearer <MCP_AUTH_TOKEN>`; without a token they stay hidden. Regex search (`/pattern/flags`) is likewise limited to authenticated callers — others get a literal match. Settings → MCP in the app generates these snippets for your own origin and token.
 
@@ -76,7 +82,7 @@ Drop the `headers` entry to use only the public tools.
 | Variable | Where | Effect |
 | --- | --- | --- |
 | `MCP_ENABLED` | Pages binding / Compose env | `/mcp` is on unless this is `false` or `0`. Compose defaults it to `true`. |
-| `MCP_AUTH_TOKEN` | Pages secret / Compose env | Unlocks the personal MCP tools and `/api/tracker` sync. Unset, both are off (`/api/tracker` answers `501`). |
+| `MCP_AUTH_TOKEN` | Pages secret / Compose env | Unlocks the personal MCP tools plus `/api/tracker` and `/api/pins` sync. Unset, all are off (`/api/tracker` and `/api/pins` answer `501`). |
 | `VITE_UMAMI_URL` | Build time | Umami script URL, e.g. `https://umami.example.com/script.js`. |
 | `VITE_UMAMI_WEBSITE_ID` | Build time | Umami website ID. Analytics are injected only when **both** Umami variables are set; the build then adds that origin to the CSP in `dist/_headers`. |
 
@@ -98,6 +104,7 @@ flowchart TD
   Browser -->|GET /html| HtmlFn[Pages Function: /html]
   Browser -->|GET /health.json| HealthFn[Pages Function: /health.json]
   Browser -->|GET/PUT /api/tracker<br/>bearer token| TrackerFn[Pages Function: /api/tracker]
+  Browser -->|GET/PUT /api/pins<br/>bearer token| PinsFn[Pages Function: /api/pins]
   McpClient[MCP client] -->|POST /mcp| McpFn[Pages Function: /mcp]
 
   TopicsFn -->|read topics.json| KV[(Cloudflare KV: TOPICS_KV)]
@@ -105,7 +112,8 @@ flowchart TD
   HtmlFn -->|read topics.json + enrichment.json| KV
   HealthFn -->|read refresh-status.json| KV
   TrackerFn -->|read/write tracker| KV
-  McpFn -->|read topics + enrichment<br/>read/write monitors + tracker| KV
+  PinsFn -->|read/write pins| KV
+  McpFn -->|read topics + enrichment<br/>read/write monitors + tracker + pins| KV
 
   Enricher[Enricher<br/>tools/enricher + LiteLLM] -->|GET topics + enrichment| TopicsFn
   Enricher -->|POST /admin/enrich| EnrichAdmin[Pages Function: /admin/enrich]

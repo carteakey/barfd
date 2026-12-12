@@ -25,8 +25,16 @@
             <td>Open the selected deal's thread</td>
           </tr>
           <tr>
+            <td><kbd>p</kbd></td>
+            <td>Pin or unpin the selected deal</td>
+          </tr>
+          <tr>
+            <td><kbd>P</kbd></td>
+            <td>Show only pinned deals</td>
+          </tr>
+          <tr>
             <td><kbd>t</kbd></td>
-            <td>Track the selected deal for follow-up</td>
+            <td>Log used deal or track follow-up</td>
           </tr>
           <tr>
             <td><kbd>a</kbd></td>
@@ -34,7 +42,7 @@
           </tr>
           <tr>
             <td><kbd>b</kbd></td>
-            <td>Open the follow-up tracker</td>
+            <td>Open My deals &amp; follow-ups</td>
           </tr>
           <tr>
             <td><kbd>?</kbd></td>
@@ -66,7 +74,7 @@
           </tr>
           <tr>
             <td><strong>Status</strong></td>
-            <td>Fresh ≤24h · Active ≤7d · Aging ≤30d · Stale &gt;30d</td>
+            <td>Hot (discussing now) · Fresh ≤24h · Active ≤7d · Aging ≤30d · Stale &gt;30d</td>
           </tr>
         </tbody>
       </table>

@@ -46,6 +46,100 @@ export function getFreshnessStatus(dateString, now = Date.now()) {
   return FRESHNESS_LEVELS.find((level) => hours <= level.maxHours);
 }
 
+/**
+ * Measures how actively a deal is being discussed right now.
+ *
+ * Uses observed recent reply deltas from `/activity.json` when available
+ * (catching spikes even on older megathreads), and falls back to recency +
+ * lifetime reply velocity when deltas have not accumulated yet.
+ */
+export function getDiscussionBuzz(topic, activityEntry = null, now = Date.now()) {
+  const lastReplyHours = elapsedHours(topic?.last_post_time || topic?.post_time, now);
+  const ageHours = elapsedHours(topic?.post_time, now);
+  const totalReplies = Math.max(0, Number(topic?.total_replies) || 0);
+
+  const recentReplies = Math.max(0, Number(activityEntry?.replies_recent) || 0);
+  const lastIntervalReplies = Math.max(0, Number(activityEntry?.replies_last) || 0);
+  const recentRate = Math.max(0, Number(activityEntry?.replies_per_hour) || 0);
+
+  if (recentReplies > 0 && lastReplyHours !== null && lastReplyHours <= 3) {
+    const recencyWeight = 1 / (1 + lastReplyHours);
+    const buzzScore = recentReplies * 2 + lastIntervalReplies * 3 + recentRate * recencyWeight;
+    const isHot = (recentReplies >= 8 && lastReplyHours <= 2) || lastIntervalReplies >= 5;
+    return {
+      isHot,
+      buzzScore,
+      source: "delta",
+      recentReplies,
+      lastIntervalReplies,
+      repliesPerHour: recentRate,
+      detail: `+${recentReplies} ${recentReplies === 1 ? "reply" : "replies"} recently`,
+    };
+  }
+
+  if (lastReplyHours === null || lastReplyHours > 3 || totalReplies < 5) {
+    return {
+      isHot: false,
+      buzzScore: 0,
+      source: "none",
+      recentReplies: 0,
+      lastIntervalReplies: 0,
+      repliesPerHour: 0,
+      detail: "",
+    };
+  }
+
+  const effectiveAgeHours = Math.max(ageHours ?? lastReplyHours, 0.5);
+  const rate = Math.round((totalReplies / effectiveAgeHours) * 10) / 10;
+  const isHot = lastReplyHours <= 2 && (
+    (totalReplies >= 8 && rate >= 2.5)
+    || (lastReplyHours <= 1 && totalReplies >= 25 && rate >= 1)
+  );
+  const buzzScore = (rate * 3 + Math.log2(totalReplies + 1)) / (1 + lastReplyHours);
+  return {
+    isHot,
+    buzzScore,
+    source: "heuristic",
+    recentReplies: 0,
+    lastIntervalReplies: 0,
+    repliesPerHour: rate,
+    detail: `Active now · ${rate >= 1 ? `${rate}/hr` : `${totalReplies} replies`}`,
+  };
+}
+
+/**
+ * Returns the deal's status badge descriptor: `off-feed` for aged-off pinned
+ * snapshots, `hot` when people are actively discussing it right now, or the
+ * standard recency tier (`fresh`, `active`, `aging`, `stale`, `unknown`).
+ */
+export function getDealStatus(topic, activityEntry = null, now = Date.now()) {
+  if (topic?._pinnedOffFeed) {
+    return {
+      key: "off-feed",
+      label: "Off feed",
+      icon: "history",
+      description: "Pinned snapshot — no longer in the live feed",
+      detail: "",
+    };
+  }
+
+  const buzz = getDiscussionBuzz(topic, activityEntry, now);
+  if (buzz.isHot) {
+    return {
+      key: "hot",
+      label: "Hot",
+      icon: "local_fire_department",
+      description: `Discussing now · ${buzz.detail}`,
+      detail: buzz.source === "delta" ? `+${buzz.recentReplies}` : "",
+    };
+  }
+
+  return {
+    ...getFreshnessStatus(topic?.last_post_time || topic?.post_time, now),
+    detail: "",
+  };
+}
+
 const DAY_MS = 24 * HOUR_MS;
 const DATE_ONLY = /^(\d{4})-(\d{2})-(\d{2})$/;
 const MONTH_DAY = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" });

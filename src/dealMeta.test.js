@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 
-import { formatDealAge, formatDealExpiry, getFreshnessStatus, getVoteBreakdown } from "./dealMeta.js";
+import {
+  formatDealAge,
+  formatDealExpiry,
+  getDealStatus,
+  getDiscussionBuzz,
+  getFreshnessStatus,
+  getVoteBreakdown,
+} from "./dealMeta.js";
 
 const NOW = Date.parse("2026-08-11T12:00:00Z");
 
@@ -118,5 +125,60 @@ describe("getVoteBreakdown", () => {
     expect(getVoteBreakdown({})).toEqual(empty);
     expect(getVoteBreakdown(undefined)).toEqual(empty);
     expect(getVoteBreakdown({ Votes: { total_up: "x", total_down: -2 } })).toEqual(empty);
+  });
+});
+
+describe("getDiscussionBuzz & getDealStatus", () => {
+  it("flags deals with a real reply delta burst as Hot", () => {
+    const topic = {
+      topic_id: 1,
+      total_replies: 400,
+      post_time: "2026-08-01T12:00:00Z",
+      last_post_time: "2026-08-11T11:50:00Z",
+    };
+    const status = getDealStatus(topic, { replies_recent: 18, replies_last: 9, replies_per_hour: 18 }, NOW);
+    expect(status).toMatchObject({
+      key: "hot",
+      label: "Hot",
+      icon: "local_fire_department",
+      detail: "+18",
+    });
+    expect(status.description).toContain("+18 replies recently");
+  });
+
+  it("falls back to reply velocity + recency when no activity deltas exist", () => {
+    const fastNew = {
+      topic_id: 2,
+      total_replies: 20,
+      post_time: "2026-08-11T10:00:00Z",
+      last_post_time: "2026-08-11T11:50:00Z",
+    };
+    expect(getDealStatus(fastNew, null, NOW)).toMatchObject({ key: "hot", label: "Hot", detail: "" });
+
+    // Quiet recent thread stays Fresh, not Hot
+    const quiet = {
+      topic_id: 3,
+      total_replies: 3,
+      post_time: "2026-08-11T09:00:00Z",
+      last_post_time: "2026-08-11T11:30:00Z",
+    };
+    expect(getDealStatus(quiet, null, NOW).key).toBe("fresh");
+
+    // Busy yesterday, silent for 8 hours -> Fresh, not Hot right now
+    const cooled = {
+      topic_id: 4,
+      total_replies: 150,
+      post_time: "2026-08-10T12:00:00Z",
+      last_post_time: "2026-08-11T04:00:00Z",
+    };
+    expect(getDiscussionBuzz(cooled, { replies_recent: 20, replies_last: 0, replies_per_hour: 10 }, NOW).isHot).toBe(false);
+    expect(getDealStatus(cooled, null, NOW).key).toBe("fresh");
+  });
+
+  it("marks aged-off pinned snapshots as Off feed", () => {
+    expect(getDealStatus({ _pinnedOffFeed: true }, null, NOW)).toMatchObject({
+      key: "off-feed",
+      label: "Off feed",
+    });
   });
 });

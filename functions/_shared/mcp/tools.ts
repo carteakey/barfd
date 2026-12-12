@@ -1,4 +1,13 @@
+import { readActivity, topicBuzzScore, type ActivityDocument } from "../activity";
 import { ENRICHMENT_KEY, parseEnrichment, type EnrichmentDocument } from "../enrichment";
+import {
+  MAX_PINNED_DEALS,
+  createPinnedDeal,
+  readPinnedDeals,
+  sortPinnedDeals,
+  writePinnedDeals,
+  type PinnedDeal,
+} from "../pins";
 import { readRefreshStatusJson, readTopics, type Env, type Topic } from "../topics";
 import {
   MAX_TRACKED_DEALS,
@@ -107,7 +116,7 @@ function dateValue(value: string | undefined): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-const SORTERS: Record<SearchSortKey, (a: Topic, b: Topic) => number> = {
+const SORTERS: Record<Exclude<SearchSortKey, "buzzing">, (a: Topic, b: Topic) => number> = {
   score: (a, b) => (Number(b.score) || 0) - (Number(a.score) || 0),
   title: (a, b) => a.title.localeCompare(b.title),
   post_time: (a, b) => dateValue(b.last_post_time) - dateValue(a.last_post_time),
@@ -131,7 +140,7 @@ export function searchTopics(
   params: DealSearchParams,
   limit: number,
   now: Date,
-  { allowRegex = false }: { allowRegex?: boolean } = {},
+  { allowRegex = false, activity }: { allowRegex?: boolean; activity?: ActivityDocument } = {},
 ): Topic[] {
   const filters = [params.query, ...(params.filters ?? [])].filter((filter): filter is string => Boolean(filter?.trim()));
   const dealer = params.dealer?.trim().toLowerCase();
@@ -148,6 +157,15 @@ export function searchTopics(
     return filters.every((filter) => matchesFilter(searchText, filter, allowRegex));
   });
 
+  if (params.sort === "buzzing") {
+    const scores = new Map(matched.map((topic) => [topic.topic_id, topicBuzzScore(topic, activity, now)]));
+    return [...matched]
+      .sort((a, b) =>
+        (scores.get(b.topic_id) ?? 0) - (scores.get(a.topic_id) ?? 0)
+        || dateValue(b.last_post_time) - dateValue(a.last_post_time)
+        || (Number(b.total_replies) || 0) - (Number(a.total_replies) || 0))
+      .slice(0, limit);
+  }
   return [...matched].sort(SORTERS[params.sort] ?? SORTERS.score).slice(0, limit);
 }
 
@@ -194,14 +212,52 @@ function formatTrackedDeal(item: TrackedDeal, today: string): string {
   const due = isTrackedDealDue(item, today) ? " ⏰ DUE" : "";
   const value = [item.expected_value, item.expected_amount !== null ? `$${item.expected_amount.toFixed(2)}` : ""]
     .filter(Boolean).join(" / ");
+  const spent = item.spent_amount !== undefined ? ` | Spent: $${item.spent_amount.toFixed(2)}` : "";
+  const dates = item.status === "used"
+    ? `  Used: ${item.signed_up_at}`
+    : `  Signed up: ${item.signed_up_at} | Follow up: ${item.follow_up_at}${item.deadline_at ? ` | Deadline: ${item.deadline_at}` : ""}`;
   return [
     `- **${item.title}**${item.dealer ? ` — ${item.dealer}` : ""} [${item.status}]${due}`,
-    `  ID: ${item.id} | Type: ${item.type}${value ? ` | Expected: ${value}` : ""}`,
-    `  Signed up: ${item.signed_up_at} | Follow up: ${item.follow_up_at}${item.deadline_at ? ` | Deadline: ${item.deadline_at}` : ""}`,
+    `  ID: ${item.id} | Type: ${item.type}${spent}${value ? ` | ${item.status === "used" ? "Saved" : "Expected"}: ${value}` : ""}`,
+    dates,
     ...(item.topic_id ? [`  Topic: ${item.topic_id}`] : []),
     ...(item.thread_url ? [`  Thread: ${item.thread_url}`] : []),
     ...(item.offer_url ? [`  Offer: ${item.offer_url}`] : []),
     ...(item.notes ? [`  Notes: ${item.notes.replace(/\n/g, "\n         ")}`] : []),
+  ].join("\n");
+}
+
+function formatPinnedDeal(
+  item: PinnedDeal,
+  live: Topic | undefined,
+  enrichment: EnrichmentDocument | undefined,
+  now: Date,
+): string {
+  const title = live?.title ?? item.title;
+  const dealer = live?.Offer?.dealer_name ?? item.dealer;
+  const stats = live
+    ? [
+        `Topic: ${item.topic_id}`,
+        `Score: ${live.score ?? 0}`,
+        `Replies: ${live.total_replies ?? 0}`,
+        `Freshness: ${freshnessOf(live, now)}`,
+        ...(live.Offer?.expires_at ? [`Expires: ${live.Offer.expires_at}`] : []),
+      ]
+    : [
+        `Topic: ${item.topic_id}`,
+        ...(item.score !== undefined ? [`Score: ${item.score}`] : []),
+        "off-feed snapshot",
+      ];
+  const tags = live && enrichment ? topicTags(live, enrichment) : [];
+  const thread = live ? threadUrl(live) : item.thread_url;
+  const offer = (live && isHttpUrl(live.Offer?.url) ? live.Offer.url : undefined) ?? item.offer_url;
+  return [
+    `- **${title}**${dealer ? ` — ${dealer}` : ""}${live ? "" : " [off-feed]"}`,
+    `  ${stats.join(" | ")}`,
+    `  Pinned: ${item.pinned_at.slice(0, 10)}`,
+    ...(tags.length > 0 ? [`  Tags: ${tags.map((tag) => `#${tag}`).join(" ")}`] : []),
+    ...(thread ? [`  Thread: ${thread}`] : []),
+    ...(offer ? [`  Offer: ${offer}`] : []),
   ].join("\n");
 }
 
@@ -232,7 +288,7 @@ const searchProperties: Record<string, PropertySchema> = {
     type: "string",
     enum: SEARCH_SORT_KEYS,
     default: "score",
-    description: "Sort order: score, title, post_time (latest reply), thread_start, replies, or views",
+    description: "Sort order: score, buzzing (most actively discussed right now), title, post_time (latest reply), thread_start, replies, or views",
   },
 };
 
@@ -243,8 +299,9 @@ const topicIdProperty: PropertySchema = {
 
 const trackerFieldProperties: Record<string, PropertySchema> = {
   type: { type: "string", enum: TRACKED_DEAL_TYPES, description: "Kind of follow-up" },
-  expected_value: { type: "string", description: "Free-text expected reward, such as \"$50 GC\" or \"5% back\"" },
-  expected_amount: { type: ["number", "string"], description: "Expected dollar value, used for pending/collected totals" },
+  expected_value: { type: "string", description: "Free-text expected reward or savings, such as \"$50 GC\" or \"5% back\"" },
+  expected_amount: { type: ["number", "string"], description: "Expected reward or savings dollar value ($)" },
+  spent_amount: { type: ["number", "string"], description: "Amount spent on the deal ($)" },
   follow_up_at: { type: "string", description: "Date to check on this deal (YYYY-MM-DD)" },
   deadline_at: { type: "string", description: "Hard deadline, such as the last day to claim (YYYY-MM-DD)" },
   status: { type: "string", enum: TRACKED_DEAL_STATUSES, description: "Current status" },
@@ -310,8 +367,12 @@ export const PUBLIC_TOOLS: ToolDefinition<ToolContext>[] = [
     }),
     async handler(args, { env, now, authenticated }) {
       const params = searchParams(args);
-      const [topics, enrichment] = await Promise.all([readTopics(env), readEnrichment(env)]);
-      const deals = searchTopics(topics, enrichment, params, args.limit as number, now, { allowRegex: authenticated });
+      const [topics, enrichment, activity] = await Promise.all([
+        readTopics(env),
+        readEnrichment(env),
+        params.sort === "buzzing" ? readActivity(env) : Promise.resolve(undefined),
+      ]);
+      const deals = searchTopics(topics, enrichment, params, args.limit as number, now, { allowRegex: authenticated, activity });
       if (deals.length === 0) return textResult(`No RFD deals found for ${describeSearch(params)}.`);
       return textResult(`Found ${deals.length} RFD deal(s) for ${describeSearch(params)}:\n\n${
         deals.map((deal, index) => formatDeal(deal, enrichment, index)).join("\n\n")}`);
@@ -559,15 +620,59 @@ export const PERSONAL_TOOLS: ToolDefinition<ToolContext>[] = [
     },
   },
   {
+    name: "log_used_deal",
+    description: "Quickly log a deal you bought or used with optional money spent and saved (no follow-up date required). Hydrates title, dealer and links when topic_id is cached.",
+    personal: true,
+    inputSchema: schema({
+      topic_id: topicIdProperty,
+      title: { type: "string", description: "Deal title; defaults to cached title when topic_id is given" },
+      dealer: { type: "string", description: "Retailer" },
+      thread_url: { type: "string", description: "RFD thread URL" },
+      offer_url: { type: "string", description: "Direct offer URL" },
+      spent_amount: { type: ["number", "string"], description: "Amount spent ($)" },
+      saved_amount: { type: ["number", "string"], description: "Estimated amount saved or earned back ($)" },
+      used_at: { type: "string", description: "Date used (YYYY-MM-DD, default today)" },
+      notes: { type: "string", description: "Optional note" },
+    }),
+    async handler(args, { env, now }) {
+      const input: Record<string, unknown> = {
+        ...args,
+        status: "used",
+        ...(args.saved_amount !== undefined ? { expected_amount: args.saved_amount } : {}),
+        ...(args.used_at !== undefined ? { signed_up_at: args.used_at } : {}),
+      };
+      if (args.topic_id !== undefined) {
+        const topic = findTopic(await readTopics(env), args.topic_id);
+        if (topic) {
+          input.title ??= topic.title;
+          input.dealer ??= topic.Offer?.dealer_name;
+          input.thread_url ??= threadUrl(topic);
+          if (input.offer_url === undefined && isHttpUrl(topic.Offer?.url)) input.offer_url = topic.Offer?.url;
+        } else if (input.title === undefined) {
+          return textResult(`RFD deal ${JSON.stringify(String(args.topic_id))} is not cached; pass a title to log it anyway.`, true);
+        }
+      }
+
+      const created = createTrackedDeal(input, now);
+      if (!created.ok) return textResult(`Invalid used deal: ${created.error}`, true);
+      const items = await readTrackedDeals(env);
+      if (items.length >= MAX_TRACKED_DEALS) {
+        return textResult(`At most ${MAX_TRACKED_DEALS} tracked deals can be stored. Delete some first.`, true);
+      }
+      await writeTrackedDeals(env, [...items, created.value]);
+      return textResult(`Logged used deal:\n\n${formatTrackedDeal(created.value, todayIso(now))}`);
+    },
+  },
+  {
     name: "list_tracked_deals",
-    description: "List tracked deals with what is due for follow-up and pending/collected dollar totals.",
+    description: "List tracked and used deals with what is due for follow-up plus pending, saved/collected and spent dollar totals.",
     personal: true,
     inputSchema: schema({
       status: {
         type: "string",
         enum: ["due", ...TRACKED_DEAL_STATUSES, "all"],
         default: "all",
-        description: "due (open and follow-up date reached), a specific status, or all",
+        description: "due (open and follow-up date reached), a specific status (including used), or all",
       },
     }),
     async handler(args, { env, now }) {
@@ -580,7 +685,7 @@ export const PERSONAL_TOOLS: ToolDefinition<ToolContext>[] = [
       const header = [
         "## Tracked deals",
         "",
-        `**Total:** ${summary.total} | **Due:** ${summary.due} | **Pending:** $${summary.pending_amount.toFixed(2)} | **Collected:** $${summary.collected_amount.toFixed(2)}`,
+        `**Total:** ${summary.total} | **Due:** ${summary.due} | **Pending:** $${summary.pending_amount.toFixed(2)} | **Collected:** $${summary.collected_amount.toFixed(2)} | **Spent:** $${summary.spent_amount.toFixed(2)}`,
       ].join("\n");
       if (selected.length === 0) return textResult(`${header}\n\nNo tracked deals match status ${JSON.stringify(status)}.`);
       return textResult(`${header}\n\n${selected.map((item) => formatTrackedDeal(item, today)).join("\n\n")}`);
@@ -619,6 +724,82 @@ export const PERSONAL_TOOLS: ToolDefinition<ToolContext>[] = [
       if (remaining.length === items.length) return textResult(`Tracked deal ${JSON.stringify(args.id)} was not found.`, true);
       await writeTrackedDeals(env, remaining);
       return textResult(`Tracked deal ${JSON.stringify(args.id)} deleted.`);
+    },
+  },
+  {
+    name: "pin_deal",
+    description: "Pin a deal to keep it highlighted at the top of barfd. Given a topic_id, title, dealer, score and links are filled from the cached deal.",
+    personal: true,
+    inputSchema: schema({
+      topic_id: topicIdProperty,
+      title: { type: "string", description: "Deal title; defaults to the cached deal title when topic_id is in the feed" },
+      dealer: { type: "string", description: "Retailer" },
+      thread_url: { type: "string", description: "RFD thread URL" },
+      offer_url: { type: "string", description: "Direct offer URL" },
+    }, ["topic_id"]),
+    async handler(args, { env, now }) {
+      const input: Record<string, unknown> = { ...args };
+      const topics = await readTopics(env);
+      const topic = findTopic(topics, args.topic_id);
+      if (topic) {
+        input.title ??= topic.title;
+        input.dealer ??= topic.Offer?.dealer_name;
+        input.thread_url ??= threadUrl(topic);
+        if (input.offer_url === undefined && isHttpUrl(topic.Offer?.url)) input.offer_url = topic.Offer?.url;
+        if (typeof topic.score === "number" && Number.isFinite(topic.score)) input.score = topic.score;
+      } else if (input.title === undefined) {
+        return textResult(`RFD deal ${JSON.stringify(String(args.topic_id))} is not cached; pass a title to pin it anyway.`, true);
+      }
+
+      const created = createPinnedDeal(input, now);
+      if (!created.ok) return textResult(`Invalid pinned deal: ${created.error}`, true);
+      const items = await readPinnedDeals(env);
+      const existingIndex = items.findIndex((item) => item.topic_id === created.value.topic_id);
+      if (existingIndex !== -1) {
+        const updated: PinnedDeal = { ...created.value, pinned_at: items[existingIndex].pinned_at };
+        const next = [...items];
+        next[existingIndex] = updated;
+        await writePinnedDeals(env, next);
+        return textResult(`Updated pinned deal:\n\n${formatPinnedDeal(updated, topic, undefined, now)}`);
+      }
+      if (items.length >= MAX_PINNED_DEALS) {
+        return textResult(`At most ${MAX_PINNED_DEALS} pinned deals can be stored. Unpin some first.`, true);
+      }
+      await writePinnedDeals(env, [...items, created.value]);
+      return textResult(`Pinned deal:\n\n${formatPinnedDeal(created.value, topic, undefined, now)}`);
+    },
+  },
+  {
+    name: "list_pinned_deals",
+    description: "List pinned deals, enriched with live score, replies, tags and freshness when still in the cached feed.",
+    personal: true,
+    inputSchema: schema({}),
+    async handler(_args, { env, now }) {
+      const [items, topics, enrichment] = await Promise.all([readPinnedDeals(env), readTopics(env), readEnrichment(env)]);
+      if (items.length === 0) return textResult("No pinned deals. Use pin_deal to pin one.");
+      const byId = new Map(topics.map((topic) => [String(topic.topic_id), topic]));
+      const sorted = sortPinnedDeals(items);
+      const liveCount = sorted.filter((item) => byId.has(item.topic_id)).length;
+      const header = [
+        "## Pinned deals",
+        "",
+        `**Total:** ${sorted.length} | **In live feed:** ${liveCount} | **Off-feed snapshots:** ${sorted.length - liveCount}`,
+      ].join("\n");
+      return textResult(`${header}\n\n${sorted.map((item) => formatPinnedDeal(item, byId.get(item.topic_id), enrichment, now)).join("\n\n")}`);
+    },
+  },
+  {
+    name: "unpin_deal",
+    description: "Unpin a pinned deal by topic_id.",
+    personal: true,
+    inputSchema: schema({ topic_id: topicIdProperty }, ["topic_id"]),
+    async handler(args, { env }) {
+      const topicId = String(args.topic_id).trim();
+      const items = await readPinnedDeals(env);
+      const target = items.find((item) => item.topic_id === topicId);
+      if (!target) return textResult(`Pinned deal ${JSON.stringify(topicId)} was not found.`, true);
+      await writePinnedDeals(env, items.filter((item) => item.topic_id !== topicId));
+      return textResult(`Unpinned deal ${JSON.stringify(topicId)} (${target.title}).`);
     },
   },
 ];

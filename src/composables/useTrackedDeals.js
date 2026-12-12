@@ -42,11 +42,12 @@ export const TRACKED_DEAL_TYPE_LABELS = {
   other: "Other",
 };
 
-export const TRACKED_DEAL_STATUSES = ["in_progress", "waiting_payout", "received", "missed"];
+export const TRACKED_DEAL_STATUSES = ["in_progress", "waiting_payout", "used", "received", "missed"];
 
 export const TRACKED_DEAL_STATUS_LABELS = {
   in_progress: "In progress",
   waiting_payout: "Waiting payout",
+  used: "Used",
   received: "Received",
   missed: "Missed",
 };
@@ -148,11 +149,15 @@ export function normalizeTrackedDeal(input, now = new Date()) {
 
   const today = toIsoDate(now);
   const signedUpAt = isIsoDate(input.signed_up_at) ? input.signed_up_at : today;
+  const status = TRACKED_DEAL_STATUSES.includes(input.status) ? input.status : "waiting_payout";
   const followUpAt = isIsoDate(input.follow_up_at)
     ? input.follow_up_at
-    : addDaysIso(signedUpAt, DEFAULT_FOLLOW_UP_DAYS);
+    : status === "used"
+      ? signedUpAt
+      : addDaysIso(signedUpAt, DEFAULT_FOLLOW_UP_DAYS);
   const expectedValue = cleanText(input.expected_value);
   const explicitAmount = cleanAmount(input.expected_amount);
+  const spentAmount = cleanAmount(input.spent_amount);
   const timestamp = now.toISOString();
   const createdAt = isTimestamp(input.created_at) ? input.created_at : timestamp;
 
@@ -164,11 +169,13 @@ export function normalizeTrackedDeal(input, now = new Date()) {
     expected_amount: explicitAmount ?? parseExpectedAmount(expectedValue),
     signed_up_at: signedUpAt,
     follow_up_at: followUpAt,
-    status: TRACKED_DEAL_STATUSES.includes(input.status) ? input.status : "waiting_payout",
+    status,
     notes: cleanText(input.notes, MAX_NOTES_LENGTH),
     created_at: createdAt,
     updated_at: isTimestamp(input.updated_at) ? input.updated_at : createdAt,
   };
+
+  if (spentAmount !== undefined) item.spent_amount = spentAmount;
 
   const topicId = input.topic_id == null ? "" : String(input.topic_id).trim();
   if (/^\d+$/.test(topicId)) item.topic_id = topicId;
@@ -214,24 +221,32 @@ export function isTrackedDealOpen(item) {
 export function summarizeTrackedDeals(items, now = new Date()) {
   let dueCount = 0;
   let activeCount = 0;
+  let usedCount = 0;
   let waiting = 0;
   let received = 0;
+  let spent = 0;
   for (const item of items) {
     const amount = item.expected_amount ?? 0;
+    spent += item.spent_amount ?? 0;
     if (OPEN_STATUSES.has(item.status)) {
       activeCount += 1;
       waiting += amount;
       if (isTrackedDealDue(item, now)) dueCount += 1;
-    } else if (item.status === "received") {
+    } else if (item.status === "received" || item.status === "used") {
+      usedCount += 1;
       received += amount;
     }
   }
+  const savedAmount = Math.round(received * 100) / 100;
   return {
     total: items.length,
     dueCount,
     activeCount,
+    usedCount,
     waitingAmount: Math.round(waiting * 100) / 100,
-    receivedAmount: Math.round(received * 100) / 100,
+    receivedAmount: savedAmount,
+    savedAmount,
+    spentAmount: Math.round(spent * 100) / 100,
   };
 }
 
@@ -445,7 +460,7 @@ export function updateTrackedDeal(id, patch, now = new Date()) {
   const next = { ...existing, ...patch, id, created_at: existing.created_at, updated_at: now.toISOString() };
   // Editing the reward text without an explicit amount re-parses the amount.
   if (patch && "expected_value" in patch && !("expected_amount" in patch)) next.expected_amount = null;
-  for (const key of ["topic_id", "dealer", "thread_url", "offer_url", "deadline_at"]) {
+  for (const key of ["topic_id", "dealer", "thread_url", "offer_url", "deadline_at", "spent_amount"]) {
     if (next[key] === "" || next[key] === null) delete next[key];
   }
   const result = normalizeTrackedDeal(next, now);

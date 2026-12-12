@@ -7,7 +7,7 @@ export const MAX_MONITORS = 50;
 /** Seen IDs kept per monitor; older ones fall off, by which time the topic has usually expired. */
 export const MAX_SEEN_IDS = 500;
 
-export const SEARCH_SORT_KEYS = ["score", "title", "post_time", "thread_start", "replies", "views"] as const;
+export const SEARCH_SORT_KEYS = ["score", "buzzing", "title", "post_time", "thread_start", "replies", "views"] as const;
 export type SearchSortKey = (typeof SEARCH_SORT_KEYS)[number];
 
 export const FRESHNESS_KEYS = ["fresh", "active", "aging", "stale"] as const;

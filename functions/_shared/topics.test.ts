@@ -323,7 +323,8 @@ describe("refreshTopics", () => {
       score: 18,
       Offer: expect.objectContaining({ dealer_name: "Shell" }),
     }));
-    expect(put).toHaveBeenCalledTimes(3);
+    expect(put).toHaveBeenCalledTimes(4);
+    expect(put).toHaveBeenCalledWith("activity.json", expect.any(String));
     const storedTopicsJson = put.mock.calls.find(([key]) => key === "topics.json")[1];
     const storedStatusJson = put.mock.calls.find(([key]) => key === "refresh-status.json")[1];
     const storedTarget = JSON.parse(storedTopicsJson).find((row) => row.topic_id === 2818435);
@@ -407,7 +408,8 @@ describe("refreshTopics", () => {
 
     expect(refreshed).toHaveLength(2);
     expect(refreshed).not.toContainEqual(expect.objectContaining({ topic_id: 2 }));
-    expect(put).toHaveBeenCalledTimes(2);
+    expect(put).toHaveBeenCalledTimes(3);
+    expect(put).toHaveBeenCalledWith("activity.json", expect.any(String));
     const storedStatus = JSON.parse(put.mock.calls.find(([key]) => key === "refresh-status.json")[1]);
     expect(storedStatus).toEqual(expect.objectContaining({
       ok: false,

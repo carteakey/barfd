@@ -2,7 +2,7 @@
 import dayjs from "dayjs";
 import utc from "dayjs/plugin/utc";
 
-import { formatDealAge, formatDealExpiry, getFreshnessStatus, getVoteBreakdown } from "./dealMeta.js";
+import { formatDealAge, formatDealExpiry, getDealStatus, getDiscussionBuzz, getVoteBreakdown } from "./dealMeta.js";
 import { attachTags, TAG_FILTER_PREFIX, tagFilterTerm, visibleTags } from "./enrichment.js";
 import { fetchJson, NOT_MODIFIED } from "./fetchJson.js";
 import { getFilteredSortedTopics, parseFilterTerm } from "./filterTopics.js";
@@ -15,6 +15,19 @@ import {
 } from "./preferences.js";
 import { exportLocalStorageSettings, importLocalStorageSettings } from "./settingsTransfer.js";
 import { archived, archiveDeal, unarchiveDeal, isArchived, clearArchived } from "./composables/useArchivedDeals.js";
+import {
+  clearPinned,
+  isPinned,
+  pinDeal,
+  pinnedCount,
+  pinnedDeals,
+  pinnedIds,
+  pinSyncError,
+  pinSyncStatus,
+  reloadPinnedDeals,
+  syncPinnedDeals,
+  unpinDeal,
+} from "./composables/usePinnedDeals.js";
 import { seen, markSeen, markUnseen, markAllSeen, clearSeen, reloadSeenDeals } from "./composables/useSeenDeals.js";
 import {
   addTrackedDeal,
@@ -74,6 +87,12 @@ export default {
       unarchiveDeal,
       isArchived,
       clearArchived,
+      pinnedDeals,
+      pinnedIds,
+      pinnedCount,
+      pinSyncStatus,
+      pinSyncError,
+      isPinned,
       trackedDeals,
       trackedSummary,
       syncStatus,
@@ -91,6 +110,7 @@ export default {
       sortBySetByUser: false,
       topics: [],
       enrichment: null,
+      activity: null,
       health: null,
       prefs,
       syncToken: prefs.syncToken,
@@ -104,6 +124,9 @@ export default {
       seenDropdownOpen: false,
       hideArchived: true,
       archivedDropdownOpen: false,
+      showPinnedOnly: false,
+      showHotOnly: false,
+      confirmingUnpinAll: false,
       visibleTopicCount: TOPICS_BATCH_SIZE,
       refreshIntervalId: null,
       clockIntervalId: null,
@@ -130,7 +153,10 @@ export default {
     this.initializeSortMethod();
     this.initializeTheme();
     this.setupThemeListener();
-    if (this.syncToken) syncTrackedDeals(this.syncToken);
+    if (this.syncToken) {
+      syncTrackedDeals(this.syncToken);
+      syncPinnedDeals(this.syncToken);
+    }
   },
 
   beforeUnmount() {
@@ -167,14 +193,79 @@ export default {
       this.resetVisibleTopics();
     },
 
+    showPinnedOnly() {
+      this.confirmingUnpinAll = false;
+      this.resetVisibleTopics();
+    },
+
+    showHotOnly() {
+      this.resetVisibleTopics();
+    },
+
     syncToken(token) {
-      if (token) syncTrackedDeals(token);
+      if (token) {
+        syncTrackedDeals(token);
+        syncPinnedDeals(token);
+      }
     },
   },
 
   computed: {
     taggedTopics() {
       return attachTags(this.topics, this.enrichment);
+    },
+
+    activityTopics() {
+      return this.activity?.topics && typeof this.activity.topics === "object" ? this.activity.topics : null;
+    },
+
+    hotTopicIds() {
+      const ids = new Set();
+      const activityMap = this.activityTopics;
+      const now = this.now;
+      for (const topic of this.topics) {
+        const id = String(topic.topic_id);
+        if (getDiscussionBuzz(topic, activityMap?.[id] ?? null, now).isHot) ids.add(id);
+      }
+      return ids;
+    },
+
+    hotCount() {
+      return this.hotTopicIds.size;
+    },
+
+    liveTopicIds() {
+      return new Set(this.topics.map((topic) => String(topic.topic_id)));
+    },
+
+    /** Pinned deals that have rolled off /topics.json, kept browsable from their saved snapshot. */
+    offFeedPinnedTopics() {
+      const live = this.liveTopicIds;
+      const snapshots = [];
+      for (const pin of this.pinnedDeals) {
+        if (live.has(pin.topic_id)) continue;
+        snapshots.push({
+          topic_id: pin.topic_id,
+          title: pin.title,
+          score: pin.score ?? null,
+          total_replies: null,
+          total_views: null,
+          post_time: "",
+          last_post_time: "",
+          Offer: {
+            dealer_name: pin.dealer || "",
+            url: pin.offer_url || "",
+          },
+          _pinnedOffFeed: true,
+          _threadUrl: pin.thread_url || "",
+          _pinnedAt: pin.pinned_at,
+        });
+      }
+      return attachTags(snapshots, this.enrichment);
+    },
+
+    totalAvailableCount() {
+      return this.topics.length + this.offFeedPinnedTopics.length;
     },
 
     hiddenMerchantKeys() {
@@ -197,27 +288,66 @@ export default {
 
     filteredTopics() {
       const { tags, text } = this.splitFilters;
-      const base = getFilteredSortedTopics(this.taggedTopics, text, this.sortMethod);
-      // Read the shallow refs so Vue tracks them.
+      const combined = this.offFeedPinnedTopics.length
+        ? [...this.taggedTopics, ...this.offFeedPinnedTopics]
+        : this.taggedTopics;
+      const base = getFilteredSortedTopics(combined, text, this.sortMethod, {
+        activityTopics: this.activityTopics,
+        now: this.now,
+      });
+      // Read reactive collections so Vue tracks them.
+      const pinnedSet = this.pinnedIds;
+      const hotSet = this.hotTopicIds;
       const seenMap = this.seen;
       const archivedMap = this.archived;
       const hiddenMerchants = this.hiddenMerchantKeys;
-      return base.filter((topic) => {
+
+      const pinnedLive = [];
+      const pinnedOffFeed = [];
+      const unpinned = [];
+
+      for (const topic of base) {
         const id = String(topic.topic_id);
-        if (this.hideSeen && seenMap.has(id)) return false;
-        if (this.hideArchived && archivedMap.has(id)) return false;
+        const topicPinned = pinnedSet.has(id);
+        if (this.showPinnedOnly && !topicPinned) continue;
+        if (this.showHotOnly && !hotSet.has(id)) continue;
+        // Pinned deals survive "Hide seen", "Hide archived", and hidden merchants.
+        if (!topicPinned && this.hideSeen && seenMap.has(id)) continue;
+        if (!topicPinned && this.hideArchived && archivedMap.has(id)) continue;
         const dealer = topic.Offer?.dealer_name?.trim().toLowerCase();
-        if (dealer && hiddenMerchants.has(dealer)) return false;
+        if (!topicPinned && dealer && hiddenMerchants.has(dealer)) continue;
         if (tags.length) {
           const topicTags = topic.tags.map((tag) => tag.toLowerCase());
-          if (!tags.every((tag) => topicTags.includes(tag))) return false;
+          if (!tags.every((tag) => topicTags.includes(tag))) continue;
         }
-        return true;
-      });
+        if (topicPinned) {
+          if (topic._pinnedOffFeed) pinnedOffFeed.push(topic);
+          else pinnedLive.push(topic);
+        } else {
+          unpinned.push(topic);
+        }
+      }
+
+      if (pinnedOffFeed.length > 1) {
+        pinnedOffFeed.sort((a, b) => (b._pinnedAt || "").localeCompare(a._pinnedAt || ""));
+      }
+      return [...pinnedLive, ...pinnedOffFeed, ...unpinned];
     },
 
     displayedTopics() {
       return this.filteredTopics.slice(0, this.visibleTopicCount);
+    },
+
+    lastPinnedDisplayedId() {
+      let last = null;
+      let hasUnpinned = false;
+      const pinnedSet = this.pinnedIds;
+      for (const topic of this.displayedTopics) {
+        const id = String(topic.topic_id);
+        if (pinnedSet.has(id)) last = id;
+        else hasUnpinned = true;
+      }
+      return hasUnpinned ? last : null;
     },
 
     hasMoreDisplayedTopics() {
@@ -322,33 +452,50 @@ export default {
 
     trackerButtonLabel() {
       const due = this.trackedSummary.dueCount;
-      return due ? `Follow-up tracker (${due} due)` : "Follow-up tracker";
+      return due ? `My deals (${due} due)` : "My deals & follow-ups";
+    },
+
+    trackTargetIsPinned() {
+      return Boolean(this.trackPrefill?.topic_id && !this.trackPrefill?.id && this.isPinned(this.trackPrefill.topic_id));
+    },
+
+    pinnedButtonLabel() {
+      if (this.showPinnedOnly) return "Show all deals";
+      return this.pinnedCount > 0
+        ? `Show pinned deals only (${this.pinnedCount} pinned)`
+        : "Show pinned deals only";
     },
 
     sortOptions() {
       return [
-        { key: "title", label: "Title", icon: "sort_by_alpha" },
-        { key: "dealer", label: "Dealer", icon: "storefront" },
+        { key: "score", label: "Score", icon: "trending_up" },
+        { key: "buzzing", label: "Buzzing", icon: "local_fire_department" },
         { key: "post_time", label: "Last Reply", icon: "schedule" },
         { key: "thread_start", label: "Thread Start", icon: "event" },
-        { key: "score", label: "Score", icon: "trending_up" },
         { key: "replies", label: "Replies", icon: "chat" },
         { key: "views", label: "Views", icon: "visibility" },
+        { key: "title", label: "Title", icon: "sort_by_alpha" },
+        { key: "dealer", label: "Dealer", icon: "storefront" },
       ];
     },
   },
 
   methods: {
     formatDate(dateString) {
-      return dayjs(String(dateString)).format("YYYY-MM-DD hh:mm A");
+      if (!dateString) return "—";
+      const parsed = dayjs(String(dateString));
+      return parsed.isValid() ? parsed.format("YYYY-MM-DD hh:mm A") : "—";
     },
 
     formatTableDate(dateString) {
-      return dayjs(String(dateString)).format("MM-DD HH:mm");
+      if (!dateString) return "—";
+      const parsed = dayjs(String(dateString));
+      return parsed.isValid() ? parsed.format("MM-DD HH:mm") : "—";
     },
 
     formatCount(value) {
-      return Number(value || 0).toLocaleString("en-CA");
+      if (value == null) return "—";
+      return Number(value).toLocaleString("en-CA");
     },
 
     formatDealAge,
@@ -360,11 +507,13 @@ export default {
     },
 
     freshnessStatus(topic) {
-      return getFreshnessStatus(topic.last_post_time || topic.post_time);
+      return getDealStatus(topic, this.activityTopics?.[String(topic.topic_id)] ?? null, this.now);
     },
 
     threadUrl(topic) {
-      return `${RFD_ORIGIN}${topic.web_path}`;
+      if (topic._threadUrl) return topic._threadUrl;
+      if (topic.web_path) return `${RFD_ORIGIN}${topic.web_path}`;
+      return `${RFD_ORIGIN}/viewtopic.php?t=${topic.topic_id}`;
     },
 
     isHotDeal(topic) {
@@ -420,6 +569,8 @@ export default {
       if (!value) {
         syncStatus.value = "local";
         syncError.value = "";
+        pinSyncStatus.value = "local";
+        pinSyncError.value = "";
       }
     },
 
@@ -527,6 +678,8 @@ export default {
         k: () => this.moveSelection(-1),
         o: () => this.openSelected(),
         Enter: () => this.openSelected(),
+        p: () => this.pinSelected(),
+        P: () => this.togglePinnedOnly(),
         t: () => this.trackSelected(),
         a: () => this.archiveSelected(),
         b: () => this.openTracker(),
@@ -572,6 +725,11 @@ export default {
       if (!topic) return;
       this.markSeen(topic.topic_id);
       window.open(this.threadUrl(topic), "_blank", "noopener");
+    },
+
+    pinSelected() {
+      const topic = this.selectedTopic();
+      if (topic) this.togglePin(topic);
     },
 
     trackSelected() {
@@ -684,6 +842,7 @@ export default {
       const minLoadingTime = new Promise((resolve) => setTimeout(resolve, 500));
       this.fetchHealth();
       this.fetchEnrichment();
+      this.fetchActivity();
       try {
         const [result] = await Promise.all([fetchJson("/topics.json"), minLoadingTime]);
         if (result !== NOT_MODIFIED) {
@@ -705,6 +864,17 @@ export default {
         }
       } catch {
         // Tags are optional; the list works without them.
+      }
+    },
+
+    async fetchActivity() {
+      try {
+        const result = await fetchJson("/activity.json");
+        if (result !== NOT_MODIFIED && result.data && typeof result.data === "object") {
+          this.activity = result.data;
+        }
+      } catch {
+        // Reply velocity deltas are optional; heuristic fallback handles missing /activity.json.
       }
     },
 
@@ -776,6 +946,7 @@ export default {
       if (this.menuOpen && !event.target.closest(".mobile-menu-wrapper")) this.closeMenu();
       if (this.seenDropdownOpen && !event.target.closest(".seen-dropdown-wrapper")) this.seenDropdownOpen = false;
       if (this.archivedDropdownOpen && !event.target.closest(".archived-dropdown-wrapper")) this.archivedDropdownOpen = false;
+      if (this.confirmingUnpinAll && !event.target.closest(".feed-status-bar__action--unpin")) this.confirmingUnpinAll = false;
     },
 
     toggleInfoOverlay() {
@@ -809,12 +980,54 @@ export default {
     },
 
     toggleArchive(topic) {
-      if (this.isArchived(topic.topic_id)) this.unarchiveDeal(topic.topic_id);
-      else this.archiveDeal(topic.topic_id);
+      if (this.isArchived(topic.topic_id)) {
+        this.unarchiveDeal(topic.topic_id);
+      } else {
+        if (this.isPinned(topic.topic_id)) unpinDeal(topic.topic_id);
+        this.archiveDeal(topic.topic_id);
+      }
     },
 
     handleClearArchived() {
       this.clearArchived();
+    },
+
+    // ── Pins ──────────────────────────────────────────────────────────
+
+    togglePin(topic) {
+      const id = String(topic.topic_id);
+      if (this.isPinned(id)) {
+        unpinDeal(id);
+        return;
+      }
+      if (this.isArchived(id)) this.unarchiveDeal(id);
+      const score = topic.score != null && Number.isFinite(Number(topic.score)) ? Number(topic.score) : undefined;
+      pinDeal({
+        topic_id: id,
+        title: topic.title,
+        dealer: topic.Offer?.dealer_name || "",
+        thread_url: this.threadUrl(topic),
+        offer_url: this.safeOfferUrl(topic),
+        score,
+      });
+    },
+
+    togglePinnedOnly() {
+      this.showPinnedOnly = !this.showPinnedOnly;
+    },
+
+    requestClearPinned() {
+      if (this.confirmingUnpinAll) {
+        this.handleClearPinned();
+      } else {
+        this.confirmingUnpinAll = true;
+      }
+    },
+
+    handleClearPinned() {
+      if (!clearPinned()) return;
+      this.confirmingUnpinAll = false;
+      this.showNotice("Unpinned all deals.");
     },
 
     // ── Tracker ───────────────────────────────────────────────────────
@@ -831,8 +1044,8 @@ export default {
       this.trackModalVisible = true;
     },
 
-    openManualTrack() {
-      this.trackPrefill = null;
+    openManualTrack(defaultMode = "used") {
+      this.trackPrefill = typeof defaultMode === "string" ? { defaultMode } : null;
       this.trackModalVisible = true;
     },
 
@@ -847,13 +1060,32 @@ export default {
     },
 
     saveTracked(payload) {
-      const result = payload.id ? updateTrackedDeal(payload.id, payload) : addTrackedDeal(payload);
+      const { archiveAfterSave, ...dealPayload } = payload;
+      const isNew = !dealPayload.id;
+      const result = isNew ? addTrackedDeal(dealPayload) : updateTrackedDeal(dealPayload.id, dealPayload);
       if (result.error) {
         this.showNotice(`Could not save: ${result.error}`);
         return;
       }
+      let archivedNow = false;
+      if (isNew && typeof archiveAfterSave === "boolean") {
+        if (this.prefs.archiveOnTrack !== archiveAfterSave) {
+          this.savePrefs({ archiveOnTrack: archiveAfterSave });
+        }
+        if (archiveAfterSave && dealPayload.topic_id) {
+          if (this.isPinned(dealPayload.topic_id)) unpinDeal(dealPayload.topic_id);
+          this.archiveDeal(dealPayload.topic_id);
+          archivedNow = true;
+        }
+      }
       this.closeTrackModal();
-      this.showNotice(payload.id ? "Follow-up updated." : "Deal tracked for follow-up.");
+      if (!isNew) {
+        this.showNotice("Deal updated.");
+      } else if (dealPayload.status === "used") {
+        this.showNotice(archivedNow ? "Deal logged & archived." : "Deal logged.");
+      } else {
+        this.showNotice(archivedNow ? "Follow-up tracked & archived." : "Deal tracked for follow-up.");
+      }
     },
 
     openTracker() {
@@ -874,10 +1106,11 @@ export default {
 
     syncNow() {
       if (!this.syncToken) {
-        this.showNotice("Add a personal token in Settings to sync your tracker across devices.");
+        this.showNotice("Add a personal token in Settings to sync your pins and tracker across devices.");
         return;
       }
       syncTrackedDeals(this.syncToken);
+      syncPinnedDeals(this.syncToken);
     },
 
     // ── Settings & merchants ──────────────────────────────────────────
@@ -937,13 +1170,17 @@ export default {
         return;
       }
       reloadTrackedDeals();
+      reloadPinnedDeals();
       reloadSeenDeals();
       this.prefs = loadUiPreferences();
       this.hideSeen = this.prefs.hideSeen;
       if (!this.sortBySetByUser) this.sortMethod = this.prefs.sortMethod;
       this.applyTheme(this.prefs.theme, true);
       this.showNotice("Settings restored.");
-      if (this.syncToken) syncTrackedDeals(this.syncToken);
+      if (this.syncToken) {
+        syncTrackedDeals(this.syncToken);
+        syncPinnedDeals(this.syncToken);
+      }
     },
 
     showNotice(message) {
@@ -1044,6 +1281,18 @@ export default {
           </div>
           <button
             type="button"
+            class="icon-button pinned-filter-button"
+            :class="{ active: showPinnedOnly }"
+            :title="pinnedButtonLabel"
+            :aria-label="pinnedButtonLabel"
+            :aria-pressed="showPinnedOnly"
+            @click="togglePinnedOnly"
+          >
+            <span class="material-symbols-outlined" aria-hidden="true">push_pin</span>
+            <span v-if="pinnedCount > 0" class="header-badge badge-pinned" aria-hidden="true">{{ pinnedCount }}</span>
+          </button>
+          <button
+            type="button"
             class="icon-button tracker-button"
             :title="trackerButtonLabel"
             :aria-label="trackerButtonLabel"
@@ -1096,6 +1345,16 @@ export default {
                 <span>Merchants ({{ prefs.hiddenMerchants.length }} hidden)</span>
               </button>
               <div class="dropdown-divider"></div>
+              <div class="dropdown-section-label">Pinned deals</div>
+              <button type="button" class="dropdown-item" :class="{ active: showPinnedOnly }" @click="handleMenuAction(togglePinnedOnly)">
+                <span class="material-symbols-outlined" aria-hidden="true">push_pin</span>
+                <span>{{ showPinnedOnly ? 'Show all deals' : `Pinned only (${pinnedCount})` }}</span>
+              </button>
+              <button type="button" class="dropdown-item" :disabled="pinnedCount === 0" @click="handleMenuAction(handleClearPinned)">
+                <span class="material-symbols-outlined" aria-hidden="true">keep_off</span>
+                <span>Unpin all</span>
+              </button>
+              <div class="dropdown-divider"></div>
               <div class="dropdown-section-label">Seen deals</div>
               <button type="button" class="dropdown-item" :class="{ active: hideSeen }" @click="handleMenuAction(() => { hideSeen = !hideSeen })">
                 <span class="material-symbols-outlined" aria-hidden="true">{{ hideSeen ? 'visibility' : 'visibility_off' }}</span>
@@ -1135,10 +1394,37 @@ export default {
         <div class="feed-status-bar">
           <span class="feed-status-bar__summary" :class="feedStatusClass" :title="feedStatusTitle" role="status">
             <strong>barfd</strong>
-            <span>· Showing {{ filteredTopics.length }} of {{ topics.length }} deals</span>
+            <span v-if="showPinnedOnly">· Showing {{ filteredTopics.length }} of {{ pinnedCount }} pinned {{ pinnedCount === 1 ? 'deal' : 'deals' }}</span>
+            <span v-else>· Showing {{ filteredTopics.length }} of {{ totalAvailableCount }} deals</span>
+            <span v-if="!showPinnedOnly && pinnedCount > 0">· {{ pinnedCount }} pinned</span>
             <span v-if="feedUpdatedLabel">· {{ feedUpdatedLabel }}</span>
             <span v-if="health && health.ok === false">· Refresh failing</span>
           </span>
+          <button
+            v-if="hotCount > 0 || showHotOnly"
+            type="button"
+            class="feed-status-bar__action feed-status-bar__action--hot"
+            :class="{ active: showHotOnly }"
+            :aria-pressed="showHotOnly"
+            title="Show deals actively discussed right now"
+            @click="showHotOnly = !showHotOnly"
+          >
+            <span class="material-symbols-outlined" aria-hidden="true">local_fire_department</span>
+            Hot now ({{ hotCount }})
+          </button>
+          <button v-if="showPinnedOnly" type="button" class="feed-status-bar__action" @click="showPinnedOnly = false">
+            Show all
+          </button>
+          <button
+            v-if="showPinnedOnly && pinnedCount > 0"
+            type="button"
+            class="feed-status-bar__action feed-status-bar__action--unpin"
+            :class="{ 'feed-status-bar__action--danger': confirmingUnpinAll }"
+            @click="requestClearPinned"
+          >
+            {{ confirmingUnpinAll ? 'Confirm unpin all' : 'Unpin all' }}
+          </button>
+          <span v-if="pinSyncStatus === 'error' && pinSyncError" class="feed-status-bar__error" role="status">{{ pinSyncError }}</span>
           <span v-if="notice" class="feed-status-bar__notice" role="status">{{ notice }}</span>
           <select
             class="feed-status-bar__sort"
@@ -1161,11 +1447,19 @@ export default {
         </div>
         <div class="list-view">
           <div v-if="filteredTopics.length === 0" class="empty-state">
-            <span class="material-symbols-outlined" aria-hidden="true">search_off</span>
-            <p>No deals match your filters.</p>
-            <button v-if="activeFilters.length > 0" type="button" class="empty-state-button" @click="clearAllFilters">
-              Clear filters
-            </button>
+            <span class="material-symbols-outlined" aria-hidden="true">{{ showPinnedOnly && pinnedCount === 0 ? 'push_pin' : 'search_off' }}</span>
+            <p v-if="showPinnedOnly && pinnedCount === 0">No pinned deals yet. Click the pin icon or press p on a deal to pin it.</p>
+            <p v-else-if="showPinnedOnly">No pinned deals match your filters.</p>
+            <p v-else-if="showHotOnly">No deals are actively buzzing right now.</p>
+            <p v-else>No deals match your filters.</p>
+            <div class="empty-state-actions">
+              <button v-if="activeFilters.length > 0" type="button" class="empty-state-button" @click="clearAllFilters">
+                Clear filters
+              </button>
+              <button v-if="showPinnedOnly || showHotOnly" type="button" class="empty-state-button" @click="showPinnedOnly = false; showHotOnly = false">
+                Show all deals
+              </button>
+            </div>
           </div>
           <template v-else>
             <div class="table-scroll" role="region" aria-label="Deal list" tabindex="0">
@@ -1226,7 +1520,7 @@ export default {
                       </button>
                     </th>
                     <th v-if="columns.expires" scope="col" class="col-expires" title="Offer expiry">Expires</th>
-                    <th scope="col" title="Fresh: ≤24h · Active: ≤7d · Aging: ≤30d · Stale: &gt;30d">Status</th>
+                    <th scope="col" title="Hot: discussing now · Fresh: ≤24h · Active: ≤7d · Aging: ≤30d · Stale: &gt;30d">Status</th>
                     <th scope="col" class="col-age" title="Time since original post">Age</th>
                     <th scope="col" class="deal-table__links">Links</th>
                   </tr>
@@ -1240,6 +1534,9 @@ export default {
                     :class="{
                       'deal-row--seen': seen.has(String(topic.topic_id)),
                       'deal-row--archived': archived.has(String(topic.topic_id)),
+                      'deal-row--pinned': pinnedIds.has(String(topic.topic_id)),
+                      'deal-row--pinned-last': lastPinnedDisplayedId === String(topic.topic_id),
+                      'deal-row--off-feed': Boolean(topic._pinnedOffFeed),
                       'deal-row--hot': isHotDeal(topic),
                       'deal-row--selected': selectedTopicId === String(topic.topic_id),
                     }"
@@ -1249,9 +1546,14 @@ export default {
                     <td class="deal-table__score">
                       <span
                         class="score-bubble"
-                        :class="{ positive: topic.score > 0, negative: topic.score < 0, neutral: topic.score === 0 }"
+                        :class="{
+                          positive: topic.score != null && topic.score > 0,
+                          negative: topic.score != null && topic.score < 0,
+                          neutral: topic.score == null || topic.score === 0,
+                        }"
                       >
-                        <span v-if="topic.score > 0">+{{ topic.score }}</span>
+                        <span v-if="topic.score == null">—</span>
+                        <span v-else-if="topic.score > 0">+{{ topic.score }}</span>
                         <span v-else>{{ topic.score }}</span>
                       </span>
                     </td>
@@ -1297,8 +1599,8 @@ export default {
                     >{{ getVoteBreakdown(topic).label }}</td>
                     <td class="deal-table__number">{{ formatCount(topic.total_replies) }}</td>
                     <td class="deal-table__number col-views">{{ formatCount(topic.total_views) }}</td>
-                    <td class="deal-table__date col-posted" :title="formatDate(topic.post_time)">{{ formatTableDate(topic.post_time) }}</td>
-                    <td class="deal-table__date" :title="formatDate(topic.last_post_time)">{{ formatTableDate(topic.last_post_time) }}</td>
+                    <td class="deal-table__date col-posted" :title="topic._pinnedOffFeed ? 'Off feed' : formatDate(topic.post_time)">{{ formatTableDate(topic.post_time) }}</td>
+                    <td class="deal-table__date" :title="topic._pinnedOffFeed ? 'Off feed' : formatDate(topic.last_post_time)">{{ formatTableDate(topic.last_post_time) }}</td>
                     <td
                       v-if="columns.expires"
                       class="deal-table__expires col-expires"
@@ -1308,10 +1610,10 @@ export default {
                     <td class="deal-table__status" :title="freshnessStatus(topic).description">
                       <span class="freshness-indicator" :class="`freshness-indicator--${freshnessStatus(topic).key}`">
                         <span class="material-symbols-outlined freshness-icon" aria-hidden="true">{{ freshnessStatus(topic).icon }}</span>
-                        {{ freshnessStatus(topic).label }}
+                        {{ freshnessStatus(topic).label }}<span v-if="freshnessStatus(topic).detail" class="freshness-detail">{{ freshnessStatus(topic).detail }}</span>
                       </span>
                     </td>
-                    <td class="deal-table__age col-age" :title="`Posted ${formatDate(topic.post_time)}`">{{ formatDealAge(topic.post_time) }}</td>
+                    <td class="deal-table__age col-age" :title="topic._pinnedOffFeed ? 'Off feed' : `Posted ${formatDate(topic.post_time)}`">{{ formatDealAge(topic.post_time) }}</td>
                     <td class="deal-table__links">
                       <div class="deal-table__links-grid">
                         <a
@@ -1339,9 +1641,20 @@ export default {
                         <button
                           type="button"
                           class="table-icon-link table-action-button"
+                          :class="{ 'table-action-button--pinned': isPinned(topic.topic_id) }"
+                          :title="isPinned(topic.topic_id) ? 'Unpin deal' : 'Pin deal'"
+                          :aria-label="isPinned(topic.topic_id) ? 'Unpin deal' : 'Pin deal'"
+                          :aria-pressed="isPinned(topic.topic_id)"
+                          @click.stop="togglePin(topic)"
+                        >
+                          <span class="material-symbols-outlined" aria-hidden="true">push_pin</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="table-icon-link table-action-button"
                           :class="{ 'table-action-button--tracked': isDealTracked(topic.topic_id) }"
-                          :title="isDealTracked(topic.topic_id) ? 'Edit follow-up' : 'Track for follow-up'"
-                          :aria-label="isDealTracked(topic.topic_id) ? 'Edit follow-up' : 'Track for follow-up'"
+                          :title="isDealTracked(topic.topic_id) ? 'Edit logged deal' : 'Log or track deal'"
+                          :aria-label="isDealTracked(topic.topic_id) ? 'Edit logged deal' : 'Log or track deal'"
                           @click.stop="openTrackModal(topic)"
                         >
                           <span class="material-symbols-outlined" aria-hidden="true">{{ isDealTracked(topic.topic_id) ? 'bookmark_added' : 'bookmark_add' }}</span>
@@ -1373,6 +1686,8 @@ export default {
                 :class="{
                   'deal-row--seen': seen.has(String(topic.topic_id)),
                   'deal-row--archived': archived.has(String(topic.topic_id)),
+                  'deal-row--pinned': pinnedIds.has(String(topic.topic_id)),
+                  'deal-row--off-feed': Boolean(topic._pinnedOffFeed),
                   'deal-row--selected': selectedTopicId === String(topic.topic_id),
                 }"
                 @click.capture="onDealClick(topic, $event)"
@@ -1380,8 +1695,12 @@ export default {
                 <div class="deal-card__top">
                   <span
                     class="score-bubble"
-                    :class="{ positive: topic.score > 0, negative: topic.score < 0, neutral: topic.score === 0 }"
-                  >{{ topic.score > 0 ? `+${topic.score}` : topic.score }}</span>
+                    :class="{
+                      positive: topic.score != null && topic.score > 0,
+                      negative: topic.score != null && topic.score < 0,
+                      neutral: topic.score == null || topic.score === 0,
+                    }"
+                  >{{ topic.score == null ? '—' : topic.score > 0 ? `+${topic.score}` : topic.score }}</span>
                   <button
                     v-if="topic.Offer?.dealer_name"
                     type="button"
@@ -1399,7 +1718,10 @@ export default {
                     class="freshness-pill freshness-indicator"
                     :class="`freshness-indicator--${freshnessStatus(topic).key}`"
                     :title="freshnessStatus(topic).description"
-                  >{{ freshnessStatus(topic).label }}</span>
+                  >
+                    <span v-if="freshnessStatus(topic).key === 'hot'" class="material-symbols-outlined freshness-icon" aria-hidden="true">local_fire_department</span>
+                    {{ freshnessStatus(topic).label }}<span v-if="freshnessStatus(topic).detail" class="freshness-detail">{{ freshnessStatus(topic).detail }}</span>
+                  </span>
                   <div class="deal-card__actions">
                     <a
                       v-if="safeOfferUrl(topic)"
@@ -1414,8 +1736,18 @@ export default {
                     <button
                       type="button"
                       class="table-icon-link table-action-button"
+                      :class="{ 'table-action-button--pinned': isPinned(topic.topic_id) }"
+                      :aria-label="isPinned(topic.topic_id) ? 'Unpin deal' : 'Pin deal'"
+                      :aria-pressed="isPinned(topic.topic_id)"
+                      @click.stop="togglePin(topic)"
+                    >
+                      <span class="material-symbols-outlined" aria-hidden="true">push_pin</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="table-icon-link table-action-button"
                       :class="{ 'table-action-button--tracked': isDealTracked(topic.topic_id) }"
-                      :aria-label="isDealTracked(topic.topic_id) ? 'Edit follow-up' : 'Track for follow-up'"
+                      :aria-label="isDealTracked(topic.topic_id) ? 'Edit logged deal' : 'Log or track deal'"
                       @click.stop="openTrackModal(topic)"
                     >
                       <span class="material-symbols-outlined" aria-hidden="true">{{ isDealTracked(topic.topic_id) ? 'bookmark_added' : 'bookmark_add' }}</span>
@@ -1454,10 +1786,16 @@ export default {
                   >{{ tag }}</button>
                 </div>
                 <div class="deal-card__meta">
-                  <span>{{ formatCount(topic.total_replies) }} replies</span>
-                  <span>{{ formatCount(topic.total_views) }} views</span>
-                  <span v-if="columns.votes" :class="{ 'votes--controversial': getVoteBreakdown(topic).isControversial }">{{ getVoteBreakdown(topic).label }}</span>
-                  <span :title="`Posted ${formatDate(topic.post_time)}`">{{ formatDealAge(topic.post_time) }} old</span>
+                  <template v-if="topic._pinnedOffFeed">
+                    <span>Pinned snapshot</span>
+                    <span v-if="topic._pinnedAt">Pinned {{ formatTableDate(topic._pinnedAt) }}</span>
+                  </template>
+                  <template v-else>
+                    <span>{{ formatCount(topic.total_replies) }} replies</span>
+                    <span>{{ formatCount(topic.total_views) }} views</span>
+                    <span v-if="columns.votes" :class="{ 'votes--controversial': getVoteBreakdown(topic).isControversial }">{{ getVoteBreakdown(topic).label }}</span>
+                    <span :title="`Posted ${formatDate(topic.post_time)}`">{{ formatDealAge(topic.post_time) }} old</span>
+                  </template>
                 </div>
               </li>
             </ul>
@@ -1485,6 +1823,8 @@ export default {
     <TrackDealModal
       :visible="trackModalVisible"
       :prefill="trackPrefill"
+      :archive-by-default="prefs.archiveOnTrack"
+      :is-pinned-deal="trackTargetIsPinned"
       @close="closeTrackModal"
       @save="saveTracked"
     />
@@ -1563,6 +1903,13 @@ export default {
   font-weight: 600;
 }
 
+.empty-state-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
 .empty-state-button {
   padding: 8px 12px;
   border: 1px solid var(--border-color-light);
@@ -1639,8 +1986,8 @@ export default {
   font-weight: 600;
 }
 
-.deal-row--seen,
-.deal-card.deal-row--seen {
+.deal-row--seen:not(.deal-row--pinned),
+.deal-card.deal-row--seen:not(.deal-row--pinned) {
   opacity: 0.4;
   transition: opacity 0.2s ease;
 }

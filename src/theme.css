@@ -38,6 +38,7 @@
   --score-positive-text: white;
   --score-negative-bg: rgb(140, 50, 50);
   --score-negative-text: white;
+  --freshness-hot: #c2410c;
   --freshness-fresh: #167a3d;
   --freshness-active: #0969a8;
   --freshness-aging: #a35a00;
@@ -50,6 +51,10 @@
   --control-active-border: color-mix(in srgb, var(--text-primary) 28%, var(--border-color-light));
   --tracked: #0b6bcb;
   --tracked-subtle: color-mix(in srgb, var(--tracked) 14%, transparent);
+  --pinned: #b45309;
+  --pinned-text: #ffffff;
+  --pinned-subtle: color-mix(in srgb, var(--pinned) 14%, transparent);
+  --pinned-row: color-mix(in srgb, var(--pinned) 8%, var(--bg-secondary));
   --warning: #a35a00;
   --warning-subtle: color-mix(in srgb, var(--warning) 14%, transparent);
   --danger: #b42318;
@@ -82,6 +87,7 @@
     --score-positive-text: white;
     --score-negative-bg: rgb(120, 45, 45);
     --score-negative-text: white;
+    --freshness-hot: #fb923c;
     --freshness-fresh: #67d58b;
     --freshness-active: #69b6f2;
     --freshness-aging: #ffbd66;
@@ -93,6 +99,10 @@
     --control-active-border: color-mix(in srgb, var(--text-primary) 30%, var(--border-color-light));
     --tracked: #69b6f2;
     --tracked-subtle: color-mix(in srgb, var(--tracked) 18%, transparent);
+    --pinned: #f5b942;
+    --pinned-text: #1a1a1a;
+    --pinned-subtle: color-mix(in srgb, var(--pinned) 18%, transparent);
+    --pinned-row: color-mix(in srgb, var(--pinned) 10%, var(--bg-secondary));
     --warning: #ffbd66;
     --warning-subtle: color-mix(in srgb, var(--warning) 16%, transparent);
     --danger: #ff7a7a;
@@ -126,6 +136,7 @@ html.dark-theme {
   --score-positive-text: white;
   --score-negative-bg: rgb(120, 45, 45);
   --score-negative-text: white;
+  --freshness-hot: #fb923c;
   --freshness-fresh: #67d58b;
   --freshness-active: #69b6f2;
   --freshness-aging: #ffbd66;
@@ -137,6 +148,10 @@ html.dark-theme {
   --control-active-border: color-mix(in srgb, var(--text-primary) 30%, var(--border-color-light));
   --tracked: #69b6f2;
   --tracked-subtle: color-mix(in srgb, var(--tracked) 18%, transparent);
+  --pinned: #f5b942;
+  --pinned-text: #1a1a1a;
+  --pinned-subtle: color-mix(in srgb, var(--pinned) 18%, transparent);
+  --pinned-row: color-mix(in srgb, var(--pinned) 10%, var(--bg-secondary));
   --warning: #ffbd66;
   --warning-subtle: color-mix(in srgb, var(--warning) 16%, transparent);
   --danger: #ff7a7a;
@@ -175,6 +190,10 @@ html.light-theme {
   --control-active-border: color-mix(in srgb, var(--text-primary) 28%, var(--border-color-light));
   --tracked: #0b6bcb;
   --tracked-subtle: color-mix(in srgb, var(--tracked) 14%, transparent);
+  --pinned: #b45309;
+  --pinned-text: #ffffff;
+  --pinned-subtle: color-mix(in srgb, var(--pinned) 14%, transparent);
+  --pinned-row: color-mix(in srgb, var(--pinned) 8%, var(--bg-secondary));
   --warning: #a35a00;
   --warning-subtle: color-mix(in srgb, var(--warning) 14%, transparent);
   --danger: #b42318;
@@ -311,6 +330,55 @@ kbd {
   background-color: var(--bg-input);
   color: var(--text-primary);
   font: inherit;
+}
+
+.feed-status-bar__action {
+  padding: 1px 7px;
+  border: 1px solid var(--border-color-light);
+  border-radius: 999px;
+  background-color: var(--bg-input);
+  color: var(--text-primary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.feed-status-bar__action:hover,
+.feed-status-bar__action:focus-visible {
+  border-color: var(--border-color-hover);
+  color: var(--accent);
+  outline: none;
+}
+
+.feed-status-bar__action--danger {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.feed-status-bar__action--hot {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--freshness-hot);
+  border-color: color-mix(in srgb, var(--freshness-hot) 40%, var(--border-color-light));
+}
+
+.feed-status-bar__action--hot .material-symbols-outlined {
+  font-size: 13px;
+  font-variation-settings: "FILL" 1;
+}
+
+.feed-status-bar__action--hot.active {
+  background-color: color-mix(in srgb, var(--freshness-hot) 16%, var(--bg-input));
+  border-color: var(--freshness-hot);
+  color: var(--freshness-hot);
+}
+
+.feed-status-bar__error {
+  color: var(--danger);
+  font-weight: 600;
 }
 
 .feed-status--fresh {
@@ -615,6 +683,17 @@ kbd {
   color: #fff;
 }
 
+.header-badge.badge-pinned,
+.badge-pinned {
+  background-color: var(--pinned);
+  color: var(--pinned-text);
+}
+
+.pinned-filter-button.active .material-symbols-outlined {
+  color: var(--pinned);
+  font-variation-settings: "FILL" 1;
+}
+
 .icon-button:has(.header-badge) {
   position: relative;
 }
@@ -678,9 +757,9 @@ kbd {
 .deal-table__col-dealer { width: 150px; }
 .deal-table__col-number { width: 72px; }
 .deal-table__col-date { width: 112px; }
-.deal-table__col-status { width: 80px; }
+.deal-table__col-status { width: 96px; }
 .deal-table__col-age { width: 64px; }
-.deal-table__col-links { width: 124px; }
+.deal-table__col-links { width: 152px; }
 .deal-table__col-expires { width: 82px; }
 .deal-table__col-tags { width: 130px; }
 .deal-table__col-votes { width: 88px; }
@@ -723,6 +802,20 @@ kbd {
 
 .deal-row:hover {
   background-color: var(--bg-input-focus);
+}
+
+/* Pinned rows stay surfaced at the top with a calm warm tint and accent bar. */
+.deal-row--pinned,
+.deal-row--pinned:nth-child(even) {
+  background-color: var(--pinned-row);
+}
+
+.deal-row--pinned > td:first-child {
+  box-shadow: inset 3px 0 0 var(--pinned);
+}
+
+.deal-row--pinned-last > td {
+  border-bottom: 2px solid color-mix(in srgb, var(--pinned) 45%, var(--border-color-light));
 }
 
 /* Keyboard (j/k) selection. Inset shadow, so row height never shifts. */
@@ -783,12 +876,12 @@ kbd {
   white-space: nowrap;
 }
 
-/* Fixed 4-slot action grid: [Thread] [Offer | placeholder] [Track] [Archive].
+/* Fixed 5-slot action grid: [Thread] [Offer | placeholder] [Pin] [Track] [Archive].
    Render an empty .table-icon-slot when there is no offer URL so every icon
    lines up down the column. */
 .deal-table__links-grid {
   display: grid;
-  grid-template-columns: repeat(4, 24px);
+  grid-template-columns: repeat(5, 24px);
   gap: 4px;
   justify-content: end;
   align-items: center;
@@ -930,11 +1023,19 @@ kbd {
   font-size: 14px;
 }
 
+.freshness-indicator--hot { color: var(--freshness-hot); }
+.freshness-indicator--hot .freshness-icon { font-variation-settings: "FILL" 1; }
+.freshness-detail {
+  font-size: 9px;
+  font-weight: 700;
+  opacity: 0.9;
+}
 .freshness-indicator--fresh { color: var(--freshness-fresh); }
 .freshness-indicator--active { color: var(--freshness-active); }
 .freshness-indicator--aging { color: var(--freshness-aging); }
 .freshness-indicator--stale,
 .freshness-indicator--unknown { color: var(--freshness-stale); }
+.freshness-indicator--off-feed { color: var(--pinned); }
 
 .hot-deal-icon {
   display: inline-block;
@@ -1047,6 +1148,17 @@ kbd {
   color: var(--accent);
 }
 
+.table-action-button--pinned,
+.table-action-button--pinned:hover {
+  border-radius: 4px;
+  background-color: var(--pinned-subtle);
+  color: var(--pinned);
+}
+
+.table-action-button--pinned .material-symbols-outlined {
+  font-variation-settings: "FILL" 1;
+}
+
 .table-action-button--tracked,
 .table-action-button--tracked:hover {
   border-radius: 4px;
@@ -1150,6 +1262,11 @@ mark {
   border: 1px solid var(--border-color-light);
   border-radius: 6px;
   background-color: var(--bg-secondary);
+}
+
+.deal-card.deal-row--pinned {
+  border-left: 3px solid var(--pinned);
+  background-color: var(--pinned-row);
 }
 
 .deal-card.deal-row--selected {

@@ -27,6 +27,7 @@ export const TRACKED_DEAL_TYPES = [
 export const TRACKED_DEAL_STATUSES = [
   "in_progress",
   "waiting_payout",
+  "used",
   "received",
   "missed",
 ] as const;
@@ -44,6 +45,7 @@ export interface TrackedDeal {
   type: TrackedDealType;
   expected_value: string;
   expected_amount: number | null;
+  spent_amount?: number;
   signed_up_at: string; // YYYY-MM-DD
   follow_up_at: string; // YYYY-MM-DD
   deadline_at?: string; // YYYY-MM-DD
@@ -117,8 +119,19 @@ const FIELD_RULES: Record<string, (value: unknown) => { value: unknown } | { err
     }
     return { value: Math.round(amount * 100) / 100 };
   },
+  spent_amount: (value) => {
+    if (value === null || value === "") return { value: undefined };
+    const amount = typeof value === "string" ? Number(value.replace(/[$,\s]/g, "")) : value;
+    if (typeof amount !== "number" || !Number.isFinite(amount) || amount < 0) {
+      return { error: "spent_amount must be a non-negative number or null" };
+    }
+    return { value: Math.round(amount * 100) / 100 };
+  },
   signed_up_at: requiredDate("signed_up_at"),
-  follow_up_at: requiredDate("follow_up_at"),
+  follow_up_at: (value) => {
+    if (value === null || value === "") return { value: undefined };
+    return isIsoDate(value) ? { value } : { error: "follow_up_at must be a YYYY-MM-DD date" };
+  },
   deadline_at: (value) => {
     if (value === null || value === "") return { value: undefined };
     return isIsoDate(value) ? { value } : { error: "deadline_at must be a YYYY-MM-DD date" };
@@ -187,7 +200,13 @@ export function createTrackedDeal(input: unknown, now = new Date()): ValidationO
   const fields = validated.value;
 
   if (fields.title === undefined) return { ok: false, error: "title is required" };
-  if (fields.follow_up_at === undefined) return { ok: false, error: "follow_up_at must be a YYYY-MM-DD date" };
+  const signedUpAt = (fields.signed_up_at as string | undefined) ?? todayIso(now);
+  const status = (fields.status as TrackedDealStatus | undefined) ?? "in_progress";
+  // Instant "used" deals do not need a future reminder date; default to the day used.
+  if (fields.follow_up_at === undefined) {
+    if (status === "used") fields.follow_up_at = signedUpAt;
+    else return { ok: false, error: "follow_up_at must be a YYYY-MM-DD date" };
+  }
 
   const timestamp = now.toISOString();
   return {
@@ -197,8 +216,8 @@ export function createTrackedDeal(input: unknown, now = new Date()): ValidationO
       type: "other",
       expected_value: "",
       expected_amount: null,
-      signed_up_at: todayIso(now),
-      status: "in_progress",
+      signed_up_at: signedUpAt,
+      status,
       notes: "",
       ...fields,
       created_at: timestamp,
@@ -214,6 +233,10 @@ export function updateTrackedDeal(item: TrackedDeal, patch: unknown, now = new D
   if (!validated.ok) return validated;
 
   const updated: TrackedDeal = { ...item, ...validated.value, updated_at: now.toISOString() } as TrackedDeal;
+  if (updated.follow_up_at === undefined) {
+    if (updated.status === "used") updated.follow_up_at = updated.signed_up_at;
+    else return { ok: false, error: "follow_up_at must be a YYYY-MM-DD date" };
+  }
   if (typeof patch.append_note === "string" && patch.append_note.trim()) {
     const line = `[${todayIso(now)}] ${patch.append_note.trim()}`;
     updated.notes = updated.notes ? `${updated.notes}\n${line}` : line;
@@ -290,25 +313,36 @@ export function isTrackedDealDue(item: TrackedDeal, today = todayIso()): boolean
 export interface TrackedDealSummary {
   total: number;
   due: number;
+  used: number;
   pending_amount: number;
   collected_amount: number;
+  spent_amount: number;
 }
 
 export function summarizeTrackedDeals(items: TrackedDeal[], today = todayIso()): TrackedDealSummary {
   let due = 0;
+  let used = 0;
   let pending = 0;
   let collected = 0;
+  let spent = 0;
   for (const item of items) {
     if (isTrackedDealDue(item, today)) due += 1;
     const amount = item.expected_amount ?? 0;
-    if (OPEN_STATUSES.has(item.status)) pending += amount;
-    else if (item.status === "received") collected += amount;
+    spent += item.spent_amount ?? 0;
+    if (OPEN_STATUSES.has(item.status)) {
+      pending += amount;
+    } else if (item.status === "received" || item.status === "used") {
+      used += 1;
+      collected += amount;
+    }
   }
   return {
     total: items.length,
     due,
+    used,
     pending_amount: Math.round(pending * 100) / 100,
     collected_amount: Math.round(collected * 100) / 100,
+    spent_amount: Math.round(spent * 100) / 100,
   };
 }
 

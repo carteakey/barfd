@@ -1,3 +1,5 @@
+import { getDiscussionBuzz } from "./dealMeta.js";
+
 /** Sort keys supported by the deals list (matches App sort options). */
 export const SORT_KEYS = [
   "title",
@@ -5,15 +7,21 @@ export const SORT_KEYS = [
   "post_time",
   "thread_start",
   "score",
+  "buzzing",
   "replies",
   "views",
 ];
 
+function dateValue(value) {
+  const time = Date.parse(value || "");
+  return Number.isFinite(time) ? time : 0;
+}
+
 const SORT_FNS = {
   title: (a, b) => a.title.localeCompare(b.title),
   dealer: (a, b) => (a.Offer?.dealer_name || "").localeCompare(b.Offer?.dealer_name || ""),
-  post_time: (a, b) => new Date(b.last_post_time) - new Date(a.last_post_time),
-  thread_start: (a, b) => new Date(b.post_time) - new Date(a.post_time),
+  post_time: (a, b) => dateValue(b.last_post_time) - dateValue(a.last_post_time),
+  thread_start: (a, b) => dateValue(b.post_time) - dateValue(a.post_time),
   score: (a, b) => (Number(b.score) || 0) - (Number(a.score) || 0),
   replies: (a, b) => (Number(b.total_replies) || 0) - (Number(a.total_replies) || 0),
   views: (a, b) => (Number(b.total_views) || 0) - (Number(a.total_views) || 0),
@@ -76,13 +84,28 @@ export function filterTopicsByActiveFilters(topics, activeFilters) {
 
 /**
  * Returns a new array sorted by the given method (defaults to score).
+ * `options.activityTopics` maps topic_id -> `/activity.json` entry for `buzzing`.
  */
-export function sortTopics(topics, sortMethod) {
+export function sortTopics(topics, sortMethod, options = {}) {
+  if (sortMethod === "buzzing") {
+    const activityTopics = options.activityTopics || null;
+    const now = options.now ?? Date.now();
+    const scores = new Map(
+      topics.map((topic) => [
+        topic,
+        getDiscussionBuzz(topic, activityTopics?.[String(topic.topic_id)] ?? null, now).buzzScore,
+      ]),
+    );
+    return [...topics].sort((a, b) =>
+      (scores.get(b) ?? 0) - (scores.get(a) ?? 0)
+      || dateValue(b.last_post_time) - dateValue(a.last_post_time)
+      || (Number(b.total_replies) || 0) - (Number(a.total_replies) || 0));
+  }
   const fn = SORT_FNS[sortMethod] || SORT_FNS.score;
   return [...topics].sort(fn);
 }
 
-export function getFilteredSortedTopics(topics, activeFilters, sortMethod) {
+export function getFilteredSortedTopics(topics, activeFilters, sortMethod, options = {}) {
   const filtered = filterTopicsByActiveFilters(topics, activeFilters);
-  return sortTopics(filtered, sortMethod);
+  return sortTopics(filtered, sortMethod, options);
 }

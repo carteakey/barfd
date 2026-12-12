@@ -343,15 +343,39 @@ describe("tracker schema helpers", () => {
     expect(isTrackedDealDue(deal({ status: "missed" }), "2026-12-09")).toBe(false);
   });
 
-  it("summarizeTrackedDeals totals pending and collected amounts", () => {
+  it("summarizeTrackedDeals totals pending, collected/saved, and spent amounts", () => {
     const summary = summarizeTrackedDeals([
-      deal({ id: "a", expected_amount: 10.1 }),
+      deal({ id: "a", expected_amount: 10.1, spent_amount: 50 }),
       deal({ id: "b", expected_amount: 20.2, status: "waiting_payout", follow_up_at: "2027-01-01" }),
-      deal({ id: "c", expected_amount: 5, status: "received" }),
+      deal({ id: "c", expected_amount: 5, status: "received", spent_amount: 20 }),
       deal({ id: "d", expected_amount: 99, status: "missed" }),
       deal({ id: "e", expected_amount: null }),
+      deal({ id: "f", expected_amount: 35, spent_amount: 120.5, status: "used" }),
     ], "2026-12-09");
-    expect(summary).toEqual({ total: 5, due: 2, pending_amount: 30.3, collected_amount: 5 });
+    expect(summary).toEqual({
+      total: 6,
+      due: 2,
+      used: 2,
+      pending_amount: 30.3,
+      collected_amount: 40,
+      spent_amount: 190.5,
+    });
+  });
+
+  it("createTrackedDeal allows used deals without follow_up_at and normalizes spent_amount", () => {
+    const result = createTrackedDeal({
+      title: "Samsung SSD",
+      status: "used",
+      spent_amount: "$159.99",
+      expected_amount: "40",
+    }, NOW);
+    expect(result.ok && result.value).toMatchObject({
+      status: "used",
+      signed_up_at: "2026-12-09",
+      follow_up_at: "2026-12-09",
+      spent_amount: 159.99,
+      expected_amount: 40,
+    });
   });
 
   it("mergeTrackedDeals prefers the incoming copy on equal timestamps", () => {

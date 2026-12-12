@@ -18,15 +18,25 @@ function emptyForm() {
     dealer: "",
     thread_url: "",
     offer_url: "",
-    type: "cashback",
+    type: "other",
     expected_value: "",
     expected_amount: "",
+    spent_amount: "",
     signed_up_at: today,
     follow_up_at: addDaysIso(today, 30),
     deadline_at: "",
-    status: "waiting_payout",
+    status: "used",
     notes: "",
   };
+}
+
+/** Parses a clean dollar input like "40", "$40", or "12.50"; returns null when mixed with text. */
+function parsePlainMoney(text) {
+  const trimmed = String(text || "").trim();
+  if (!trimmed) return null;
+  if (!/^\$?\s*\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?$|^\$?\s*\d+(?:\.\d{1,2})?$/.test(trimmed)) return null;
+  const amount = Number(trimmed.replace(/[$,\s]/g, ""));
+  return Number.isFinite(amount) && amount >= 0 ? Math.round(amount * 100) / 100 : null;
 }
 
 export default {
@@ -34,8 +44,12 @@ export default {
 
   props: {
     visible: { type: Boolean, default: false },
-    /** `{ topic_id, title, dealer, thread_url, offer_url }` for a new item, or a stored item to edit. */
+    /** `{ topic_id, title, dealer, thread_url, offer_url, defaultMode? }` for a new item, or a stored item to edit. */
     prefill: { type: Object, default: null },
+    /** Default state of "Archive from feed" when logging a deal from the feed. */
+    archiveByDefault: { type: Boolean, default: true },
+    /** Whether the target deal is currently pinned, so the archive checkbox copy is explicit. */
+    isPinnedDeal: { type: Boolean, default: false },
   },
 
   emits: ["close", "save"],
@@ -43,6 +57,10 @@ export default {
   data() {
     return {
       form: emptyForm(),
+      mode: "used",
+      rewardInput: "",
+      archiveAfterSave: true,
+      showMore: false,
       error: "",
       followUpChips: FOLLOW_UP_CHIPS,
       typeOptions: TRACKED_DEAL_TYPES.map((value) => ({ value, label: TRACKED_DEAL_TYPE_LABELS[value] })),
@@ -54,11 +72,23 @@ export default {
     isEditing() {
       return Boolean(this.prefill?.id);
     },
-    heading() {
-      return this.isEditing ? "Edit tracked deal" : "Track this deal";
+    hasPrefilledDeal() {
+      return Boolean(this.prefill?.title) && !this.isEditing;
     },
-    parsedAmount() {
-      return parseExpectedAmount(this.form.expected_value);
+    canArchiveFromFeed() {
+      return Boolean(this.form.topic_id) && !this.isEditing;
+    },
+    heading() {
+      if (this.isEditing) return "Edit deal";
+      return this.mode === "used" ? "Log deal" : "Track follow-up";
+    },
+    submitLabel() {
+      if (this.isEditing) return "Save changes";
+      return this.mode === "used" ? "Log deal" : "Track follow-up";
+    },
+    parsedRewardAmount() {
+      const plain = parsePlainMoney(this.rewardInput);
+      return plain !== null ? plain : parseExpectedAmount(this.rewardInput);
     },
     statusOptions() {
       const options = [
@@ -66,7 +96,11 @@ export default {
         { value: "in_progress", label: "In progress" },
       ];
       if (this.isEditing) {
-        options.push({ value: "received", label: "Received" }, { value: "missed", label: "Missed" });
+        options.push(
+          { value: "used", label: "Used" },
+          { value: "received", label: "Received" },
+          { value: "missed", label: "Missed" },
+        );
       }
       return options;
     },
@@ -99,8 +133,42 @@ export default {
         if (value !== undefined && value !== null) base[key] = String(value);
       }
       if (source.expected_amount == null) base.expected_amount = "";
+      if (source.spent_amount == null) base.spent_amount = "";
+
+      if (source.id) {
+        this.mode = source.status === "used" ? "used" : "follow_up";
+      } else {
+        this.mode = source.defaultMode === "follow_up" ? "follow_up" : "used";
+        base.status = this.mode === "used" ? "used" : "waiting_payout";
+        if (this.mode === "follow_up" && !source.type) base.type = "cashback";
+      }
+
+      if (source.expected_value) {
+        this.rewardInput = String(source.expected_value);
+      } else if (source.expected_amount != null) {
+        this.rewardInput = String(source.expected_amount);
+      } else {
+        this.rewardInput = "";
+      }
+
+      this.archiveAfterSave = this.archiveByDefault;
+      this.showMore = false;
       this.form = base;
       this.error = "";
+    },
+
+    setMode(nextMode) {
+      if (this.mode === nextMode) return;
+      this.mode = nextMode;
+      if (nextMode === "used") {
+        this.form.status = "used";
+      } else {
+        if (this.form.status === "used") this.form.status = "waiting_payout";
+        if (!this.form.follow_up_at || this.form.follow_up_at === this.form.signed_up_at) {
+          this.form.follow_up_at = addDaysIso(this.form.signed_up_at || toIsoDate(), 30);
+        }
+        if (this.form.type === "other" && !this.isEditing) this.form.type = "cashback";
+      }
     },
 
     open() {
@@ -109,10 +177,17 @@ export default {
       if (!dialog || dialog.open) return;
       dialog.showModal();
       this.attachLightDismissFallback();
+      this.$nextTick(() => {
+        const focusEl = this.hasPrefilledDeal ? this.$refs.spentInput : this.$refs.titleInput;
+        focusEl?.focus?.();
+      });
     },
 
     onDialogClose() {
       this.detachLightDismissFallback();
+      if (this.$refs.dialogEl?.contains(document.activeElement)) {
+        document.activeElement?.blur?.();
+      }
       if (this.visible) this.$emit("close");
     },
 
@@ -160,21 +235,61 @@ export default {
         this.error = "Give the deal a title.";
         return;
       }
-      if (!this.form.follow_up_at) {
+
+      const spentText = String(this.form.spent_amount).trim();
+      let spentAmount = null;
+      if (spentText !== "") {
+        spentAmount = Number(spentText.replace(/[$,\s]/g, ""));
+        if (!Number.isFinite(spentAmount) || spentAmount < 0) {
+          this.error = "Spent amount must be a non-negative number, or leave it blank.";
+          return;
+        }
+      }
+
+      const rewardRaw = this.rewardInput.trim();
+      const plainReward = parsePlainMoney(rewardRaw);
+      const overrideText = String(this.form.expected_amount).trim();
+      let expectedValue = "";
+      let expectedAmount = null;
+
+      if (plainReward !== null) {
+        expectedAmount = plainReward;
+      } else if (rewardRaw !== "") {
+        expectedValue = rewardRaw;
+        expectedAmount = parseExpectedAmount(rewardRaw);
+      }
+
+      if (overrideText !== "") {
+        const parsedOverride = Number(overrideText.replace(/[$,\s]/g, ""));
+        if (!Number.isFinite(parsedOverride) || parsedOverride < 0) {
+          this.error = "Amount must be a non-negative number, or leave it blank.";
+          return;
+        }
+        // Only apply the advanced override if the user explicitly set a distinct number or non-numeric reward text.
+        if (plainReward === null || parsedOverride !== plainReward) {
+          expectedAmount = parsedOverride;
+        }
+      }
+
+      const isUsed = this.mode === "used";
+      if (!isUsed && !this.form.follow_up_at) {
         this.error = "Pick a follow-up date.";
         return;
       }
-      const amountText = String(this.form.expected_amount).trim();
+
       const payload = {
         ...this.form,
         title,
-        expected_amount: amountText === "" ? null : Number(amountText.replace(/[$,\s]/g, "")),
+        status: isUsed ? "used" : (this.form.status === "used" ? "waiting_payout" : this.form.status),
+        follow_up_at: isUsed ? (this.form.signed_up_at || toIsoDate()) : this.form.follow_up_at,
+        expected_value: expectedValue,
+        expected_amount: expectedAmount,
+        spent_amount: spentAmount,
       };
-      if (payload.expected_amount !== null && !Number.isFinite(payload.expected_amount)) {
-        this.error = "Amount must be a number, or leave it blank.";
-        return;
-      }
       if (!payload.id) delete payload.id;
+      if (this.canArchiveFromFeed) {
+        payload.archiveAfterSave = this.archiveAfterSave;
+      }
       this.$emit("save", payload);
     },
   },
@@ -192,7 +307,7 @@ export default {
     <form class="track-modal__form" @submit.prevent="submit">
       <header class="track-modal__header">
         <h1 id="track-modal-title">
-          <span class="material-symbols-outlined" aria-hidden="true">bookmark_added</span>
+          <span class="material-symbols-outlined" aria-hidden="true">{{ mode === "used" ? "shopping_bag" : "bookmark_added" }}</span>
           {{ heading }}
         </h1>
         <button type="button" class="track-modal__close" aria-label="Close" @click="$refs.dialogEl.close()">
@@ -201,56 +316,73 @@ export default {
       </header>
 
       <div class="track-modal__body">
-        <label class="field">
+        <div class="mode-switch" role="group" aria-label="Deal mode">
+          <button
+            type="button"
+            class="mode-switch__btn"
+            :aria-pressed="mode === 'used'"
+            @click="setMode('used')"
+          >
+            <span class="material-symbols-outlined" aria-hidden="true">check_circle</span>
+            Used it
+          </button>
+          <button
+            type="button"
+            class="mode-switch__btn"
+            :aria-pressed="mode === 'follow_up'"
+            @click="setMode('follow_up')"
+          >
+            <span class="material-symbols-outlined" aria-hidden="true">notifications_active</span>
+            Follow up
+          </button>
+        </div>
+
+        <div v-if="hasPrefilledDeal && !showMore" class="deal-preview">
+          <p class="deal-preview__title">{{ form.title }}</p>
+          <p v-if="form.dealer || form.thread_url" class="deal-preview__meta">
+            <span v-if="form.dealer" class="deal-preview__dealer">{{ form.dealer }}</span>
+            <a v-if="form.thread_url" :href="form.thread_url" target="_blank" rel="noopener noreferrer">
+              <span class="material-symbols-outlined" aria-hidden="true">forum</span>
+              RFD thread
+            </a>
+          </p>
+        </div>
+
+        <label v-else class="field">
           <span class="field__label">Deal</span>
-          <input v-model="form.title" type="text" required maxlength="500" autofocus placeholder="Rogers 5G+ $75 bill credit" />
+          <input
+            ref="titleInput"
+            v-model="form.title"
+            type="text"
+            required
+            maxlength="500"
+            placeholder="Rogers 5G+ $75 bill credit"
+          />
         </label>
 
         <div class="field-row">
           <label class="field">
-            <span class="field__label">Dealer</span>
-            <input v-model="form.dealer" type="text" maxlength="500" placeholder="Rogers" />
-          </label>
-          <label class="field">
-            <span class="field__label">Status</span>
-            <select v-model="form.status">
-              <option v-for="option in statusOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
-            </select>
-          </label>
-        </div>
-
-        <fieldset class="field">
-          <legend class="field__label">Type</legend>
-          <div class="pill-group">
-            <label
-              v-for="option in typeOptions"
-              :key="option.value"
-              class="pill"
-              :class="{ 'pill--active': form.type === option.value }"
-            >
-              <input v-model="form.type" type="radio" name="track-type" :value="option.value" />
-              {{ option.label }}
-            </label>
-          </div>
-        </fieldset>
-
-        <div class="field-row">
-          <label class="field field--grow">
-            <span class="field__label">Expected reward</span>
-            <input v-model="form.expected_value" type="text" maxlength="500" placeholder="$75 bill credit" />
-          </label>
-          <label class="field field--amount">
-            <span class="field__label">Amount ($)</span>
+            <span class="field__label">Spent ($)</span>
             <input
-              v-model="form.expected_amount"
+              ref="spentInput"
+              v-model="form.spent_amount"
               type="text"
               inputmode="decimal"
-              :placeholder="parsedAmount != null ? String(parsedAmount) : 'auto'"
+              placeholder="Optional"
+            />
+          </label>
+          <label class="field">
+            <span class="field__label">{{ mode === "used" ? "Saved / back ($)" : "Expected back" }}</span>
+            <input
+              v-model="rewardInput"
+              type="text"
+              maxlength="500"
+              :placeholder="mode === 'used' ? 'Optional (e.g. 40)' : '$75 bill credit or 75'"
             />
           </label>
         </div>
 
-        <div class="field">
+        <div v-if="mode === 'follow_up'" class="field">
           <span id="track-follow-up-label" class="field__label">Follow up on</span>
           <div class="chip-row" role="group" aria-labelledby="track-follow-up-label">
             <button
@@ -265,33 +397,78 @@ export default {
           </div>
         </div>
 
-        <div class="field-row">
-          <label class="field">
-            <span class="field__label">Signed up</span>
-            <input v-model="form.signed_up_at" type="date" />
-          </label>
-          <label class="field">
-            <span class="field__label">Deadline (optional)</span>
-            <input v-model="form.deadline_at" type="date" />
-          </label>
-        </div>
-
-        <label class="field">
-          <span class="field__label">Notes</span>
-          <textarea v-model="form.notes" rows="3" maxlength="5000" placeholder="Promo code, rep name, what to say when you call…"></textarea>
+        <label v-if="canArchiveFromFeed" class="check-row">
+          <input v-model="archiveAfterSave" type="checkbox" />
+          <span>{{ isPinnedDeal ? "Archive & unpin from feed" : "Archive from feed" }}</span>
         </label>
 
-        <p v-if="form.thread_url" class="track-modal__thread">
-          <span class="material-symbols-outlined" aria-hidden="true">forum</span>
-          <a :href="form.thread_url" target="_blank" rel="noopener noreferrer">RFD thread</a>
-        </p>
+        <details class="more-details" :open="showMore" @toggle="showMore = $event.target.open">
+          <summary class="more-details__summary">
+            <span class="material-symbols-outlined" aria-hidden="true">{{ showMore ? "expand_less" : "expand_more" }}</span>
+            More details
+          </summary>
+          <div class="more-details__content">
+            <div class="field-row">
+              <label class="field">
+                <span class="field__label">Dealer</span>
+                <input v-model="form.dealer" type="text" maxlength="500" placeholder="Rogers" />
+              </label>
+              <label v-if="mode === 'follow_up' || isEditing" class="field">
+                <span class="field__label">Status</span>
+                <select v-model="form.status">
+                  <option v-for="option in statusOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
+                </select>
+              </label>
+            </div>
+
+            <fieldset class="field">
+              <legend class="field__label">Type</legend>
+              <div class="pill-group">
+                <label
+                  v-for="option in typeOptions"
+                  :key="option.value"
+                  class="pill"
+                  :class="{ 'pill--active': form.type === option.value }"
+                >
+                  <input v-model="form.type" type="radio" name="track-type" :value="option.value" />
+                  {{ option.label }}
+                </label>
+              </div>
+            </fieldset>
+
+            <div class="field-row">
+              <label class="field">
+                <span class="field__label">{{ mode === "used" ? "Used on" : "Signed up" }}</span>
+                <input v-model="form.signed_up_at" type="date" />
+              </label>
+              <label v-if="mode === 'follow_up'" class="field">
+                <span class="field__label">Deadline (optional)</span>
+                <input v-model="form.deadline_at" type="date" />
+              </label>
+              <label v-else class="field">
+                <span class="field__label">Exact saved ($)</span>
+                <input
+                  v-model="form.expected_amount"
+                  type="text"
+                  inputmode="decimal"
+                  :placeholder="parsedRewardAmount != null ? String(parsedRewardAmount) : 'auto'"
+                />
+              </label>
+            </div>
+
+            <label class="field">
+              <span class="field__label">Notes</span>
+              <textarea v-model="form.notes" rows="2" maxlength="5000" placeholder="Promo code, rep name, receipt note…"></textarea>
+            </label>
+          </div>
+        </details>
 
         <p v-if="error" class="track-modal__error" role="alert">{{ error }}</p>
       </div>
 
       <footer class="track-modal__footer">
         <button type="button" class="btn" @click="$refs.dialogEl.close()">Cancel</button>
-        <button type="submit" class="btn btn--primary">{{ isEditing ? "Save changes" : "Track deal" }}</button>
+        <button type="submit" class="btn btn--primary">{{ submitLabel }}</button>
       </footer>
     </form>
   </dialog>
@@ -299,7 +476,7 @@ export default {
 
 <style scoped>
 .track-modal {
-  width: min(560px, calc(100vw - 24px));
+  width: min(500px, calc(100vw - 24px));
   max-height: min(90dvh, 880px);
   padding: 0;
   border: 1px solid var(--border-color-light);
@@ -344,12 +521,12 @@ export default {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 1.2rem;
+  font-size: 1.15rem;
 }
 
 .track-modal__header h1 .material-symbols-outlined {
   color: var(--accent);
-  font-size: 1.4rem;
+  font-size: 1.35rem;
 }
 
 .track-modal__close {
@@ -373,15 +550,90 @@ export default {
 .track-modal__body {
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  padding: 8px 20px 16px;
+  gap: 12px;
+  padding: 6px 20px 16px;
   overflow-y: auto;
+}
+
+.mode-switch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--bg-primary);
+}
+
+.mode-switch__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 0.875rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.mode-switch__btn .material-symbols-outlined {
+  font-size: 1.05rem;
+}
+
+.mode-switch__btn[aria-pressed="true"] {
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  box-shadow: 0 1px 3px var(--shadow-medium);
+}
+
+.deal-preview {
+  padding: 10px 12px;
+  border: 1px solid var(--border-color-light);
+  border-radius: 10px;
+  background: var(--bg-primary);
+}
+
+.deal-preview__title {
+  margin: 0;
+  font-size: 0.9rem;
+  font-weight: 600;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.deal-preview__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: 4px 0 0;
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+}
+
+.deal-preview__dealer {
+  font-weight: 600;
+}
+
+.deal-preview__meta a {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--link-color);
+}
+
+.deal-preview__meta .material-symbols-outlined {
+  font-size: 0.95rem;
 }
 
 .field {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
   margin: 0;
   padding: 0;
@@ -389,13 +641,9 @@ export default {
   flex: 1;
 }
 
-.field--amount {
-  flex: 0 0 110px;
-}
-
 .field__label {
   padding: 0;
-  font-size: 0.75rem;
+  font-size: 0.72rem;
   font-weight: 600;
   letter-spacing: 0.02em;
   text-transform: uppercase;
@@ -404,7 +652,7 @@ export default {
 
 .field-row {
   display: flex;
-  gap: 12px;
+  gap: 10px;
 }
 
 .field input[type="text"],
@@ -414,7 +662,7 @@ export default {
 .chip-row input[type="date"] {
   width: 100%;
   box-sizing: border-box;
-  padding: 9px 11px;
+  padding: 8px 10px;
   border: 1px solid var(--border-color-light);
   border-radius: 8px;
   background: var(--bg-input);
@@ -446,18 +694,18 @@ export default {
 
 .chip-row input[type="date"] {
   width: auto;
-  flex: 1 1 150px;
+  flex: 1 1 140px;
 }
 
 .pill,
 .chip {
-  padding: 6px 11px;
+  padding: 5px 10px;
   border: 1px solid var(--border-color-light);
   border-radius: 999px;
   background: var(--bg-primary);
   color: var(--text-primary);
   font: inherit;
-  font-size: 0.8125rem;
+  font-size: 0.8rem;
   cursor: pointer;
 }
 
@@ -481,21 +729,52 @@ export default {
   font-weight: 600;
 }
 
-.track-modal__thread {
-  margin: 0;
-  display: flex;
+.check-row {
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font-size: 0.8125rem;
+  gap: 8px;
+  font-size: 0.85rem;
+  cursor: pointer;
+  user-select: none;
 }
 
-.track-modal__thread .material-symbols-outlined {
-  font-size: 1.1rem;
+.check-row input {
+  accent-color: var(--accent);
+}
+
+.more-details {
+  border-top: 1px solid var(--border-color-light);
+  padding-top: 8px;
+}
+
+.more-details__summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   color: var(--text-secondary);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
 }
 
-.track-modal__thread a {
-  color: var(--link-color);
+.more-details__summary::-webkit-details-marker {
+  display: none;
+}
+
+.more-details__summary:hover {
+  color: var(--text-primary);
+}
+
+.more-details__summary .material-symbols-outlined {
+  font-size: 1.1rem;
+}
+
+.more-details__content {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 12px;
 }
 
 .track-modal__error {
@@ -535,13 +814,9 @@ export default {
   background: var(--accent-hover);
 }
 
-@media (max-width: 560px) {
+@media (max-width: 500px) {
   .field-row {
     flex-direction: column;
-  }
-
-  .field--amount {
-    flex: 1;
   }
 }
 </style>

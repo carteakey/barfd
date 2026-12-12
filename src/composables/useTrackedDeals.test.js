@@ -158,15 +158,43 @@ describe("useTrackedDeals pure helpers", () => {
     expect(mod.isTrackedDealDue(null, NOW)).toBe(false);
   });
 
-  it("summarizes counts and amounts", () => {
+  it("summarizes counts and amounts including used deals and spend", () => {
     const summary = mod.summarizeTrackedDeals([
-      storedDeal({ id: "1", follow_up_at: "2026-12-01", expected_amount: 75 }),
+      storedDeal({ id: "1", follow_up_at: "2026-12-01", expected_amount: 75, spent_amount: 100 }),
       storedDeal({ id: "2", follow_up_at: "2027-01-01", status: "in_progress", expected_amount: 12.5 }),
-      storedDeal({ id: "3", status: "received", expected_amount: 40 }),
+      storedDeal({ id: "3", status: "received", expected_amount: 40, spent_amount: 25 }),
       storedDeal({ id: "4", status: "missed", expected_amount: 100 }),
       storedDeal({ id: "5", expected_amount: null, follow_up_at: "2027-01-01" }),
+      storedDeal({ id: "6", status: "used", expected_amount: 30, spent_amount: 159.99 }),
     ], NOW);
-    expect(summary).toEqual({ total: 5, dueCount: 1, activeCount: 3, waitingAmount: 87.5, receivedAmount: 40 });
+    expect(summary).toEqual({
+      total: 6,
+      dueCount: 1,
+      activeCount: 3,
+      usedCount: 2,
+      waitingAmount: 87.5,
+      receivedAmount: 70,
+      savedAmount: 70,
+      spentAmount: 284.99,
+    });
+  });
+
+  it("defaults follow_up_at to signed_up_at and preserves spent_amount for used deals", () => {
+    const result = mod.normalizeTrackedDeal({
+      title: "Costco SSD",
+      status: "used",
+      spent_amount: "$159.99",
+      expected_amount: 40,
+    }, NOW);
+    expect(result.ok).toBe(true);
+    expect(result.value).toMatchObject({
+      status: "used",
+      signed_up_at: "2026-12-09",
+      follow_up_at: "2026-12-09",
+      spent_amount: 159.99,
+      expected_amount: 40,
+    });
+    expect(mod.isTrackedDealDue(result.value, NOW)).toBe(false);
   });
 
   it("sorts open items first, soonest follow-up first", () => {

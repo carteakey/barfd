@@ -1,3 +1,5 @@
+import { readActivity, recordReplyActivity, writeActivity } from "./activity";
+
 const TOPICS_KEY = "topics.json";
 const REFRESH_STATUS_KEY = "refresh-status.json";
 const EXPIRY_CHECK_CURSOR_KEY = "expiry-check-cursor";
@@ -146,6 +148,8 @@ export async function refreshTopics(env: Env): Promise<Topic[]> {
     .slice(0, MAX_STORED_TOPIC_COUNT);
 
   await env.TOPICS_KV.put(TOPICS_KEY, JSON.stringify(topics));
+  const previousActivity = await readActivity(env);
+  await writeActivity(env, recordReplyActivity(previousActivity, existingTopics, topics, new Date(attemptedAt)));
   const failedPages = hotDeals.failedPages + expiredDeals.failedPages;
   await writeRefreshStatus(env, {
     ok: failedPages === 0,

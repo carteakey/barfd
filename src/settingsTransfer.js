@@ -1,11 +1,13 @@
+import { normalizePinnedDealList, PINNED_DEALS_STORAGE_KEY } from "./composables/usePinnedDeals.js";
 import { normalizeTrackedDealList, TRACKED_DEALS_STORAGE_KEY } from "./composables/useTrackedDeals.js";
 import { UI_PREFS_STORAGE_KEY } from "./preferences.js";
 
 /**
  * Keys owned by the app that contain user settings, exported as raw strings.
- * The tracker list is exported separately as `trackedDeals`, and the personal
- * sync token (`barfd-sync-token`) is deliberately absent: a backup file is
- * something people share, and the token grants write access to their KV data.
+ * Tracked and pinned deals are exported separately as `trackedDeals` and
+ * `pinnedDeals`, and the personal sync token (`barfd-sync-token`) is
+ * deliberately absent: a backup file is something people share, and the token
+ * grants write access to their KV data.
  */
 export const SETTINGS_STORAGE_KEYS = [
   "sortMethod",
@@ -14,9 +16,9 @@ export const SETTINGS_STORAGE_KEYS = [
   "rfd-seen-deals",
 ];
 
-/** Version 2 added `trackedDeals`; version 1 files still import. */
-export const EXPORT_VERSION = 2;
-const SUPPORTED_VERSIONS = new Set([1, 2]);
+/** Version 2 added `trackedDeals`, version 3 added `pinnedDeals`; older files still import. */
+export const EXPORT_VERSION = 3;
+const SUPPORTED_VERSIONS = new Set([1, 2, 3]);
 
 /** Drops any token-like field from the UI blob before it leaves the browser. */
 function stripSecrets(key, value) {
@@ -40,9 +42,18 @@ function readTrackedDeals(storage) {
   }
 }
 
+function readPinnedDeals(storage) {
+  try {
+    const raw = storage.getItem(PINNED_DEALS_STORAGE_KEY);
+    return raw ? normalizePinnedDealList(JSON.parse(raw)) : [];
+  } catch {
+    return [];
+  }
+}
+
 /**
- * Serializes every app localStorage setting, plus tracked deals, into a
- * portable JSON document. Never includes the sync token.
+ * Serializes every app localStorage setting, plus tracked and pinned deals,
+ * into a portable JSON document. Never includes the sync token.
  */
 export function exportLocalStorageSettings(storage = localStorage) {
   const settings = {};
@@ -51,7 +62,12 @@ export function exportLocalStorageSettings(storage = localStorage) {
     if (value != null) settings[key] = stripSecrets(key, value);
   }
   return JSON.stringify(
-    { version: EXPORT_VERSION, settings, trackedDeals: readTrackedDeals(storage) },
+    {
+      version: EXPORT_VERSION,
+      settings,
+      trackedDeals: readTrackedDeals(storage),
+      pinnedDeals: readPinnedDeals(storage),
+    },
     null,
     2,
   );
@@ -99,6 +115,12 @@ export function importLocalStorageSettings(contents, storage = localStorage) {
     trackedDeals = normalizeTrackedDealList(parsed.trackedDeals);
   }
 
+  let pinnedDeals = null;
+  if (parsed.version >= 3 && parsed.pinnedDeals != null) {
+    if (!Array.isArray(parsed.pinnedDeals)) return false;
+    pinnedDeals = normalizePinnedDealList(parsed.pinnedDeals);
+  }
+
   for (const key of SETTINGS_STORAGE_KEYS) {
     const value = parsed.settings[key];
     if (value == null) storage.removeItem(key);
@@ -110,6 +132,14 @@ export function importLocalStorageSettings(contents, storage = localStorage) {
       storage.setItem(TRACKED_DEALS_STORAGE_KEY, JSON.stringify(trackedDeals));
     } else {
       storage.removeItem(TRACKED_DEALS_STORAGE_KEY);
+    }
+  }
+
+  if (parsed.version >= 3) {
+    if (pinnedDeals && pinnedDeals.length) {
+      storage.setItem(PINNED_DEALS_STORAGE_KEY, JSON.stringify(pinnedDeals));
+    } else {
+      storage.removeItem(PINNED_DEALS_STORAGE_KEY);
     }
   }
   return true;

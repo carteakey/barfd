@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { onRequestGet, onRequestOptions, onRequestPost } from "../../mcp";
 import { ENRICHMENT_KEY, VOCABULARY_VERSION } from "../enrichment";
+import { PINS_KEY, type PinnedDeal } from "../pins";
 import type { Env, Topic } from "../topics";
 import { TRACKER_KEY, type TrackedDeal } from "../tracker";
 import { MONITORS_KEY, markSeen, unseenTopicIds, type SavedMonitor } from "./monitors";
@@ -359,13 +360,14 @@ describe("MCP JSON-RPC methods", () => {
     expect(body.result.tools).toHaveLength(PUBLIC_TOOLS.length);
   });
 
-  it("lists all twelve tools with a valid token", async () => {
+  it("lists all sixteen tools with a valid token", async () => {
     const { env } = makeEnv({ MCP_AUTH_TOKEN: TOKEN });
     const body = await call(env, "tools/list", undefined, TOKEN);
     expect(body.result.tools.map((tool: { name: string }) => tool.name)).toEqual([
       "search_deals", "get_deal", "list_top_dealers", "deal_stats",
       "monitor_search", "check_monitors", "list_monitors", "delete_monitor",
-      "track_deal", "list_tracked_deals", "update_tracked_deal", "delete_tracked_deal",
+      "track_deal", "log_used_deal", "list_tracked_deals", "update_tracked_deal", "delete_tracked_deal",
+      "pin_deal", "list_pinned_deals", "unpin_deal",
     ]);
   });
 
@@ -428,6 +430,24 @@ describe("public tools", () => {
     expect(text).toContain("Tags: #computing");
     expect(text).toContain("Thread: https://forums.redflagdeals.com/samsung-990-pro-101/");
     expect(text).toContain("Offer: https://amazon.ca/ssd");
+  });
+
+  it("search_deals sorts by buzzing using activity deltas when available", async () => {
+    const recentTopics = [
+      topic({ topic_id: 101, title: "High score quiet", score: 120, total_replies: 80, last_post_time: "2026-12-09T11:50:00Z" }),
+      topic({ topic_id: 102, title: "Breaking discussion", score: 5, total_replies: 45, last_post_time: "2026-12-09T11:58:00Z" }),
+    ];
+    const { env } = makeEnv({}, {
+      "topics.json": recentTopics,
+      "activity.json": {
+        updated_at: NOW.toISOString(),
+        window_minutes: 60,
+        samples: [],
+        topics: { 102: { replies_recent: 28, replies_last: 14, replies_per_hour: 28 } },
+      },
+    });
+    const text = textOf(await callTool(env, "search_deals", { sort: "buzzing" }));
+    expect(text.indexOf("Breaking discussion")).toBeLessThan(text.indexOf("High score quiet"));
   });
 
   it("search_deals filters by text, regex, dealer, tag, freshness and score", async () => {
@@ -733,6 +753,108 @@ describe("tracker tools", () => {
     const text = textOf(await callTool(env, "list_tracked_deals", { status: "due" }, TOKEN));
     expect(text).toContain("**Total:** 0");
     expect(text).toContain('No tracked deals match status "due"');
+  });
+
+  it("log_used_deal records a used deal with spent and saved amounts without requiring follow_up_at", async () => {
+    const { env, kv } = makeEnv({ MCP_AUTH_TOKEN: TOKEN });
+    const text = textOf(await callTool(env, "log_used_deal", {
+      topic_id: 101,
+      spent_amount: 159,
+      saved_amount: 40,
+    }, TOKEN));
+    expect(text).toContain("Logged used deal:");
+    expect(text).toContain("[used]");
+    expect(text).toContain("Spent: $159.00 | Saved: $40.00");
+
+    const [item] = JSON.parse(kv.store.get(TRACKER_KEY)!) as TrackedDeal[];
+    expect(item).toMatchObject({
+      topic_id: "101",
+      title: "Samsung 990 Pro 2TB SSD $159",
+      status: "used",
+      spent_amount: 159,
+      expected_amount: 40,
+      signed_up_at: "2026-12-09",
+      follow_up_at: "2026-12-09",
+    });
+
+    const list = textOf(await callTool(env, "list_tracked_deals", { status: "used" }, TOKEN));
+    expect(list).toContain("**Collected:** $40.00 | **Spent:** $159.00");
+    expect(list).toContain("Samsung 990 Pro 2TB SSD $159");
+  });
+});
+
+describe("pin tools", () => {
+  it("pin_deal hydrates title, dealer, score and links from a cached topic", async () => {
+    const { env, kv } = makeEnv({ MCP_AUTH_TOKEN: TOKEN });
+    const text = textOf(await callTool(env, "pin_deal", { topic_id: 101 }, TOKEN));
+    expect(text).toContain("Pinned deal:");
+    expect(text).toContain("**Samsung 990 Pro 2TB SSD $159** — Amazon");
+    expect(text).toContain("Score: 42");
+
+    const [item] = JSON.parse(kv.store.get(PINS_KEY)!) as PinnedDeal[];
+    expect(item).toEqual({
+      topic_id: "101",
+      title: "Samsung 990 Pro 2TB SSD $159",
+      dealer: "Amazon",
+      thread_url: "https://forums.redflagdeals.com/samsung-990-pro-101/",
+      offer_url: "https://amazon.ca/ssd",
+      score: 42,
+      pinned_at: NOW.toISOString(),
+      updated_at: NOW.toISOString(),
+    });
+  });
+
+  it("pin_deal skips an invalid cached offer URL and updates an existing pin in place", async () => {
+    const topics = [topic({ topic_id: 300, title: "Odd offer", score: 7, Offer: { dealer_name: "X", url: "javascript:alert(1)" } })];
+    const { env, kv } = makeEnv({ MCP_AUTH_TOKEN: TOKEN }, { "topics.json": topics });
+    const first = await callTool(env, "pin_deal", { topic_id: 300 }, TOKEN);
+    expect(first.result.isError).toBeUndefined();
+    const [storedFirst] = JSON.parse(kv.store.get(PINS_KEY)!) as PinnedDeal[];
+    expect(storedFirst).not.toHaveProperty("offer_url");
+
+    vi.setSystemTime(new Date("2026-12-10T09:00:00Z"));
+    const second = textOf(await callTool(env, "pin_deal", { topic_id: "300", title: "Renamed deal" }, TOKEN));
+    expect(second).toContain("Updated pinned deal:");
+    const stored = JSON.parse(kv.store.get(PINS_KEY)!) as PinnedDeal[];
+    expect(stored).toHaveLength(1);
+    expect(stored[0].title).toBe("Renamed deal");
+    expect(stored[0].pinned_at).toBe(NOW.toISOString());
+    expect(stored[0].updated_at).toBe("2026-12-10T09:00:00.000Z");
+  });
+
+  it("pin_deal errors for an uncached topic without a title, and accepts one with a title", async () => {
+    const { env, kv } = makeEnv({ MCP_AUTH_TOKEN: TOKEN });
+    const missing = await callTool(env, "pin_deal", { topic_id: 999 }, TOKEN);
+    expect(missing.result.isError).toBe(true);
+    expect(textOf(missing)).toContain("not cached");
+    expect(kv.store.has(PINS_KEY)).toBe(false);
+
+    const manual = await callTool(env, "pin_deal", { topic_id: 999, title: "Older pinned deal", dealer: "Costco" }, TOKEN);
+    expect(manual.result.isError).toBeUndefined();
+    expect(textOf(manual)).toContain("[off-feed]");
+  });
+
+  it("list_pinned_deals combines live feed metadata and off-feed snapshots, and unpin_deal removes one", async () => {
+    const { env, kv } = makeEnv({ MCP_AUTH_TOKEN: TOKEN });
+    expect(textOf(await callTool(env, "list_pinned_deals", {}, TOKEN))).toContain("No pinned deals");
+
+    await callTool(env, "pin_deal", { topic_id: 101 }, TOKEN);
+    vi.setSystemTime(new Date("2026-12-09T13:00:00Z"));
+    await callTool(env, "pin_deal", { topic_id: 999, title: "Old deal", dealer: "Costco" }, TOKEN);
+
+    const list = textOf(await callTool(env, "list_pinned_deals", {}, TOKEN));
+    expect(list).toContain("**Total:** 2 | **In live feed:** 1 | **Off-feed snapshots:** 1");
+    expect(list).toContain("**Old deal** — Costco [off-feed]");
+    expect(list).toContain("off-feed snapshot");
+    expect(list).toContain("**Samsung 990 Pro 2TB SSD $159** — Amazon");
+    expect(list).toContain("Tags: #computing");
+    // Most recently pinned first
+    expect(list.indexOf("Old deal")).toBeLessThan(list.indexOf("Samsung"));
+
+    expect((await callTool(env, "unpin_deal", { topic_id: 404 }, TOKEN)).result.isError).toBe(true);
+    const unpinned = textOf(await callTool(env, "unpin_deal", { topic_id: 101 }, TOKEN));
+    expect(unpinned).toContain('Unpinned deal "101"');
+    expect((JSON.parse(kv.store.get(PINS_KEY)!) as PinnedDeal[]).map((item) => item.topic_id)).toEqual(["999"]);
   });
 });
 

@@ -14,6 +14,7 @@ const NEW_DEFAULTS = {
   layoutWidth: "fluid",
   columns: { expires: true, tags: true, votes: true },
   showMcpInHeader: false,
+  archiveOnTrack: true,
 };
 
 function createMemoryStorage() {
@@ -230,5 +231,10 @@ describe("loadUiPreferences / persistUiPreferences", () => {
   it("ignores a token smuggled into the preferences blob", () => {
     memory.setItem(UI_PREFS_STORAGE_KEY, JSON.stringify({ syncToken: "from-blob" }));
     expect(loadUiPreferences().syncToken).toBe("");
+  });
+
+  it("persists archiveOnTrack and buzzing sort", () => {
+    persistUiPreferences({ ...DEFAULT_UI_PREFERENCES, sortMethod: "buzzing", archiveOnTrack: false });
+    expect(loadUiPreferences()).toMatchObject({ sortMethod: "buzzing", archiveOnTrack: false });
   });
 });
