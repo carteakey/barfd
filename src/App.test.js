@@ -694,3 +694,140 @@ describe("App pinned deals", () => {
     expect(root.querySelectorAll("tbody .deal-row")).toHaveLength(3);
   });
 });
+
+describe("App adjustable columns", () => {
+  it("selects/drops columns, reorders via arrows & drag-and-drop, resizes, and resets", async () => {
+    installFetch();
+    await mountApp();
+
+    // Open Columns popover from the status bar
+    root.querySelector(".feed-status-bar__columns-btn").click();
+    await flush();
+    const popover = root.querySelector(".columns-popover");
+    expect(popover).not.toBeNull();
+
+    // Hide the Dealer column
+    const dealerItem = [...popover.querySelectorAll(".columns-popover__item")].find((el) => el.textContent.includes("Dealer"));
+    const dealerCheckbox = dealerItem.querySelector('input[type="checkbox"]');
+    dealerCheckbox.checked = false;
+    dealerCheckbox.dispatchEvent(new Event("change"));
+    await flush();
+    expect(root.querySelector('th[data-col-key="dealer"]')).toBeNull();
+    expect(JSON.parse(localStorage.getItem("rfd-fyi-ui")).columns.dealer).toBe(false);
+
+    // Move Deal (title) before Score using the Move left arrow button
+    popover.querySelector('[aria-label="Move Deal left"]').click();
+    await flush();
+    const headersAfterArrow = [...root.querySelectorAll("thead th")].map((th) => th.dataset.colKey);
+    expect(headersAfterArrow.slice(0, 2)).toEqual(["title", "score"]);
+
+    // Drag-and-drop table header: move Links before Score
+    const linksTh = root.querySelector('th[data-col-key="links"]');
+    const scoreTh = root.querySelector('th[data-col-key="score"]');
+    linksTh.dispatchEvent(new Event("dragstart", { bubbles: true }));
+    scoreTh.dispatchEvent(new Event("dragover", { bubbles: true, cancelable: true }));
+    scoreTh.dispatchEvent(new Event("drop", { bubbles: true, cancelable: true }));
+    linksTh.dispatchEvent(new Event("dragend", { bubbles: true }));
+    await flush();
+    const headersAfterDrop = [...root.querySelectorAll("thead th")].map((th) => th.dataset.colKey);
+    expect(headersAfterDrop.slice(0, 3)).toEqual(["title", "links", "score"]);
+
+    // Resize the Deal column via pointer events on its resize handle
+    const titleTh = root.querySelector('th[data-col-key="title"]');
+    titleTh.getBoundingClientRect = () => ({ width: 320, left: 0, right: 320, top: 0, bottom: 28, height: 28 });
+    const handle = titleTh.querySelector(".col-resize-handle");
+    const makePointer = (type, clientX) => {
+      const ev = new MouseEvent(type, { bubbles: true, cancelable: true, clientX, button: 0 });
+      Object.defineProperty(ev, "pointerType", { value: "touch" });
+      Object.defineProperty(ev, "pointerId", { value: 1 });
+      return ev;
+    };
+    handle.dispatchEvent(makePointer("pointerdown", 320));
+    window.dispatchEvent(makePointer("pointermove", 500));
+    window.dispatchEvent(makePointer("pointerup", 500));
+    await flush();
+    expect(JSON.parse(localStorage.getItem("rfd-fyi-ui")).columnWidths.title).toBe(500);
+    expect(root.querySelector(".deal-table__col-title").style.width).toBe("500px");
+
+    // Double-click resize handle resets that column width
+    handle.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    await flush();
+    expect(JSON.parse(localStorage.getItem("rfd-fyi-ui")).columnWidths.title).toBeUndefined();
+
+    // Reset all columns from the popover
+    popover.querySelector(".columns-popover__reset").click();
+    await flush();
+    expect(root.querySelector('th[data-col-key="dealer"]')).not.toBeNull();
+    const headersReset = [...root.querySelectorAll("thead th")].map((th) => th.dataset.colKey);
+    expect(headersReset.slice(0, 3)).toEqual(["score", "title", "dealer"]);
+  });
+});
+
+describe("App sync token resilience", () => {
+  it("normalizes Bearer/quoted pasted tokens, does not autofill-commit untouched tokens, and allows clearing rejected tokens", async () => {
+    installFetch({
+      "/api/tracker": (_url, init) => {
+        const auth = init?.headers?.Authorization;
+        if (auth === "Bearer valid-secret") return jsonResponse({ items: [], syncAvailable: true });
+        return jsonResponse({ error: "Unauthorized", syncAvailable: true }, 401);
+      },
+      "/api/pins": (_url, init) => {
+        const auth = init?.headers?.Authorization;
+        if (auth === "Bearer valid-secret") return jsonResponse({ items: [], syncAvailable: true });
+        return jsonResponse({ error: "Unauthorized", syncAvailable: true }, 401);
+      },
+      [`${window.location.origin}/mcp`]: (_url, init) => {
+        const auth = init?.headers?.Authorization;
+        if ((init?.method || "GET") === "GET") {
+          return jsonResponse({
+            enabled: true,
+            authenticated: auth === "Bearer valid-secret",
+            personalToolsConfigured: true,
+            tools: ["search_deals"],
+          });
+        }
+        return jsonResponse({ jsonrpc: "2.0", id: 1, result: { tools: [{ name: "search_deals" }] } });
+      },
+    });
+
+    // Seed a rejected token in localStorage
+    localStorage.setItem("barfd-sync-token", "wrong-token");
+    await mountApp();
+
+    await vi.waitFor(() => {
+      expect(root.querySelector(".feed-status-bar__error")?.textContent).toContain("Sync token was rejected");
+    });
+
+    // Open Settings and verify the token input is type="text" (masked via CSS) so password managers don't autofill it
+    const fixBtn = [...root.querySelectorAll(".feed-status-bar__action")].find((el) => el.textContent.includes("Fix in Settings"));
+    fixBtn.click();
+    await flush();
+    const dialog = root.querySelector("dialog.settings-dialog");
+    expect(dialog.open).toBe(true);
+    const tokenInput = dialog.querySelector('input[name="barfd-sync-token"]');
+    expect(tokenInput.type).toBe("text");
+    expect(tokenInput.classList.contains("token-input--masked")).toBe(true);
+
+    // Test endpoint reports rejected token rather than green Connected
+    const testBtn = [...dialog.querySelectorAll(".btn")].find((el) => el.textContent.includes("Test endpoint"));
+    testBtn.click();
+    await vi.waitFor(() => {
+      expect(dialog.querySelector(".test-status--warn")?.textContent).toContain("rejected");
+    });
+
+    // Pasting "Authorization: Bearer valid-secret" normalizes cleanly and succeeds
+    tokenInput.value = ' "Authorization: Bearer valid-secret" ';
+    tokenInput.dispatchEvent(new Event("input"));
+    tokenInput.dispatchEvent(new Event("change"));
+    await flush();
+    expect(localStorage.getItem("barfd-sync-token")).toBe("valid-secret");
+    await vi.waitFor(() => {
+      expect(root.querySelector(".feed-status-bar__error")).toBeNull();
+    });
+
+    // Clear token from Settings resets back to local-only
+    dialog.querySelector('[aria-label="Clear sync token"]').click();
+    await flush();
+    expect(localStorage.getItem("barfd-sync-token")).toBeNull();
+  });
+});

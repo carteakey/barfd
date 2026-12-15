@@ -185,10 +185,11 @@ export function bearerToken(request: Request): string | null {
 
 /** True only when a token is configured and the request carries it. */
 export async function isBearerAuthorized(request: Request, expected: string | undefined): Promise<boolean> {
-  if (!expected) return false;
+  const secret = expected?.trim();
+  if (!secret) return false;
   const provided = bearerToken(request);
   if (provided === null) return false;
-  return constantTimeEqual(provided, expected);
+  return constantTimeEqual(provided, secret);
 }
 
 // --- JSON-RPC dispatch ------------------------------------------------------

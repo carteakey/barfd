@@ -13,7 +13,7 @@
 
 import { computed, ref } from "vue";
 
-import { loadSyncToken } from "../preferences.js";
+import { loadSyncToken, normalizeSyncToken } from "../preferences.js";
 
 export const TRACKED_DEALS_STORAGE_KEY = "barfd-tracked-deals-v1";
 /** IDs deleted locally but not yet confirmed deleted on the server. */
@@ -553,7 +553,8 @@ async function describeFailure(response) {
   return `Sync failed (HTTP ${response.status})${detail}.`;
 }
 
-async function runSync(token) {
+async function runSync(rawToken) {
+  const token = normalizeSyncToken(rawToken);
   if (!token) {
     syncStatus.value = "local";
     syncError.value = "";

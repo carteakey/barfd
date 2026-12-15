@@ -9,10 +9,20 @@ import { getFilteredSortedTopics, parseFilterTerm } from "./filterTopics.js";
 import { isHotDeal } from "./hotDeals.js";
 import {
   loadUiPreferences,
+  normalizeSyncToken,
   persistSyncToken,
   persistUiPreferences,
   SORT_METHOD_KEYS,
 } from "./preferences.js";
+import {
+  DEFAULT_COLUMN_ORDER,
+  DEFAULT_COLUMNS,
+  TABLE_COLUMN_MAP,
+  clampColumnWidth,
+  isColumnAutoHidden,
+  normalizeColumnOrder,
+  reorderColumns,
+} from "./tableColumns.js";
 import { exportLocalStorageSettings, importLocalStorageSettings } from "./settingsTransfer.js";
 import { archived, archiveDeal, unarchiveDeal, isArchived, clearArchived } from "./composables/useArchivedDeals.js";
 import {
@@ -44,6 +54,7 @@ import {
   trackedSummary,
   updateTrackedDeal,
 } from "./composables/useTrackedDeals.js";
+import ColumnsPopover from "./components/ColumnsPopover.vue";
 import InfoOverlay from "./components/InfoOverlay.vue";
 import MerchantSheet from "./components/MerchantSheet.vue";
 import SettingsPanel from "./components/SettingsPanel.vue";
@@ -68,6 +79,7 @@ function isEditableTarget(element) {
 
 export default {
   components: {
+    ColumnsPopover,
     InfoOverlay,
     MerchantSheet,
     SettingsPanel,
@@ -124,6 +136,7 @@ export default {
       seenDropdownOpen: false,
       hideArchived: true,
       archivedDropdownOpen: false,
+      columnsPopoverOpen: false,
       showPinnedOnly: false,
       showHotOnly: false,
       confirmingUnpinAll: false,
@@ -131,14 +144,20 @@ export default {
       refreshIntervalId: null,
       clockIntervalId: null,
       now: Date.now(),
+      viewportWidth: typeof window !== "undefined" ? window.innerWidth : 1680,
       selectedTopicId: null,
       trackModalVisible: false,
       trackPrefill: null,
       trackerVisible: false,
       settingsVisible: false,
+      settingsFocusToken: false,
       merchantSheetVisible: false,
       merchantSearch: "",
       notice: "",
+      resizingColumn: null,
+      liveColumnWidths: {},
+      dragColumnKey: null,
+      dragOverColumnKey: null,
     };
   },
 
@@ -164,6 +183,7 @@ export default {
     window.removeEventListener("resize", this.handleResize);
     window.removeEventListener("scroll", this.handleScroll);
     window.removeEventListener("click", this.handleClickOutside);
+    this.finishColumnResize(false);
     if (this.refreshIntervalId) window.clearInterval(this.refreshIntervalId);
     if (this.clockIntervalId) window.clearInterval(this.clockIntervalId);
     clearTimeout(this.noticeTimer);
@@ -372,8 +392,76 @@ export default {
       return this.prefs.columns;
     },
 
+    hasAnyTags() {
+      return this.taggedTopics.some((t) => Array.isArray(t.tags) && t.tags.length > 0);
+    },
+
     showTagsColumn() {
-      return Boolean(this.columns.tags) && this.taggedTopics.some((t) => Array.isArray(t.tags) && t.tags.length > 0);
+      return Boolean(this.columns.tags) && this.hasAnyTags;
+    },
+
+    columnOrder() {
+      return normalizeColumnOrder(this.prefs.columnOrder);
+    },
+
+    pinnedColumns() {
+      return Array.isArray(this.prefs.pinnedColumns) ? this.prefs.pinnedColumns : [];
+    },
+
+    effectiveColumnWidths() {
+      return { ...this.prefs.columnWidths, ...this.liveColumnWidths };
+    },
+
+    renderedColumns() {
+      return this.columnOrder
+        .map((key) => TABLE_COLUMN_MAP[key])
+        .filter((col) => {
+          if (!col) return false;
+          if (col.key === "tags") return this.showTagsColumn;
+          if (col.hideable && this.columns[col.key] === false) return false;
+          return true;
+        });
+    },
+
+    tableClasses() {
+      const classes = {
+        "deal-table--resizing": Boolean(this.resizingColumn),
+      };
+      for (const key of this.pinnedColumns) {
+        classes[`deal-table--pin-${key.replace(/_/g, "-")}`] = true;
+      }
+      return classes;
+    },
+
+    tableStyle() {
+      let minWidth = 0;
+      for (const col of this.renderedColumns) {
+        if (isColumnAutoHidden(col.key, this.viewportWidth, this.pinnedColumns)) continue;
+        const custom = this.effectiveColumnWidths[col.key];
+        if (col.key === "title") {
+          minWidth += custom ?? col.minWidth;
+        } else {
+          minWidth += custom ?? col.defaultWidth;
+        }
+      }
+      return minWidth > 0 ? { minWidth: `${minWidth}px` } : {};
+    },
+
+    combinedSyncStatus() {
+      if (this.pinSyncStatus === "error" || this.syncStatus === "error") return "error";
+      if (this.pinSyncStatus === "syncing" || this.syncStatus === "syncing") return "syncing";
+      if (this.pinSyncStatus === "synced" || this.syncStatus === "synced") return "synced";
+      return "local";
+    },
+
+    combinedSyncError() {
+      if (this.pinSyncStatus === "error" && this.pinSyncError) return this.pinSyncError;
+      if (this.syncStatus === "error" && this.syncError) return this.syncError;
+      return "";
+    },
+
+    isSyncTokenRejected() {
+      return Boolean(this.combinedSyncError) && /rejected/i.test(this.combinedSyncError);
     },
 
     feedUpdatedAt() {
@@ -563,7 +651,7 @@ export default {
     },
 
     updateSyncToken(token) {
-      const value = (token || "").trim();
+      const value = normalizeSyncToken(token);
       persistSyncToken(value);
       this.syncToken = value;
       if (!value) {
@@ -572,6 +660,159 @@ export default {
         pinSyncStatus.value = "local";
         pinSyncError.value = "";
       }
+    },
+
+    // ── Table columns (select, reorder, resize) ───────────────────────
+
+    colClass(col) {
+      const baseMap = {
+        score: "deal-table__col-score",
+        title: "deal-table__col-title",
+        dealer: "deal-table__col-dealer",
+        tags: "deal-table__col-tags",
+        votes: "deal-table__col-votes",
+        replies: "deal-table__col-number",
+        views: "deal-table__col-number",
+        posted: "deal-table__col-date",
+        last_reply: "deal-table__col-date",
+        expires: "deal-table__col-expires",
+        status: "deal-table__col-status",
+        age: "deal-table__col-age",
+        links: "deal-table__col-links",
+      };
+      return [baseMap[col.key], col.responsiveClass].filter(Boolean);
+    },
+
+    colStyle(col) {
+      const custom = this.effectiveColumnWidths[col.key];
+      if (col.key === "title") {
+        return custom ? { width: `${custom}px` } : {};
+      }
+      return { width: `${custom ?? col.defaultWidth}px` };
+    },
+
+    thClass(col) {
+      return [
+        col.align === "right" ? "deal-table__number" : "",
+        col.key === "links" ? "deal-table__links" : "",
+        col.responsiveClass || "",
+        this.dragColumnKey === col.key ? "deal-table__th--dragging" : "",
+        this.dragOverColumnKey === col.key ? "deal-table__th--drag-over" : "",
+        this.resizingColumn?.key === col.key ? "deal-table__th--resizing" : "",
+      ].filter(Boolean);
+    },
+
+    toggleColumnsPopover() {
+      this.columnsPopoverOpen = !this.columnsPopoverOpen;
+    },
+
+    updateColumnVisibility({ key, enabled }) {
+      const col = TABLE_COLUMN_MAP[key];
+      if (!col || !col.hideable) return;
+      const nextColumns = { ...this.columns, [key]: enabled };
+      let nextPinned = this.pinnedColumns.filter((k) => k !== key);
+      if (enabled && col.responsiveMaxWidth != null && this.viewportWidth <= col.responsiveMaxWidth) {
+        nextPinned = [...nextPinned, key];
+      }
+      this.savePrefs({ columns: nextColumns, pinnedColumns: nextPinned });
+    },
+
+    updateColumnOrder(order) {
+      this.savePrefs({ columnOrder: normalizeColumnOrder(order) });
+    },
+
+    resetTableColumns() {
+      this.liveColumnWidths = {};
+      this.savePrefs({
+        columns: { ...DEFAULT_COLUMNS },
+        columnOrder: [...DEFAULT_COLUMN_ORDER],
+        columnWidths: {},
+        pinnedColumns: [],
+      });
+    },
+
+    startColumnResize(col, event) {
+      if (event.pointerType === "mouse" && event.button !== 0) return;
+      const th = event.currentTarget?.closest?.("th");
+      const measured = th?.getBoundingClientRect?.().width;
+      const fallback = this.effectiveColumnWidths[col.key] ?? col.defaultWidth;
+      const startWidth = Math.round(measured > 0 ? measured : fallback);
+      this.resizingColumn = {
+        key: col.key,
+        startX: event.clientX,
+        startWidth,
+        currentWidth: startWidth,
+      };
+      event.currentTarget?.setPointerCapture?.(event.pointerId);
+      window.addEventListener("pointermove", this.onColumnResizeMove);
+      window.addEventListener("pointerup", this.onColumnResizeEnd);
+      window.addEventListener("pointercancel", this.onColumnResizeEnd);
+    },
+
+    onColumnResizeMove(event) {
+      if (!this.resizingColumn) return;
+      const { key, startX, startWidth } = this.resizingColumn;
+      const nextWidth = clampColumnWidth(key, startWidth + (event.clientX - startX));
+      if (nextWidth === null) return;
+      this.resizingColumn.currentWidth = nextWidth;
+      this.liveColumnWidths = { ...this.liveColumnWidths, [key]: nextWidth };
+    },
+
+    onColumnResizeEnd() {
+      this.finishColumnResize(true);
+    },
+
+    finishColumnResize(commit) {
+      window.removeEventListener("pointermove", this.onColumnResizeMove);
+      window.removeEventListener("pointerup", this.onColumnResizeEnd);
+      window.removeEventListener("pointercancel", this.onColumnResizeEnd);
+      if (!this.resizingColumn) return;
+      const { key, currentWidth } = this.resizingColumn;
+      this.resizingColumn = null;
+      this.liveColumnWidths = {};
+      if (commit && Number.isFinite(currentWidth)) {
+        const nextWidths = { ...this.prefs.columnWidths, [key]: currentWidth };
+        this.savePrefs({ columnWidths: nextWidths });
+      }
+    },
+
+    resetColumnWidth(key) {
+      const nextWidths = { ...this.prefs.columnWidths };
+      if (!Object.prototype.hasOwnProperty.call(nextWidths, key)) return;
+      delete nextWidths[key];
+      this.savePrefs({ columnWidths: nextWidths });
+    },
+
+    onHeaderDragStart(col, event) {
+      if (this.resizingColumn || event.target?.closest?.(".col-resize-handle")) {
+        event.preventDefault();
+        return;
+      }
+      this.dragColumnKey = col.key;
+      if (event.dataTransfer) {
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("text/plain", col.key);
+      }
+    },
+
+    onHeaderDragOver(col, event) {
+      if (!this.dragColumnKey || this.dragColumnKey === col.key) return;
+      event.preventDefault();
+      this.dragOverColumnKey = col.key;
+    },
+
+    onHeaderDrop(col, event) {
+      event.preventDefault();
+      const sourceKey = this.dragColumnKey || event.dataTransfer?.getData("text/plain");
+      this.dragColumnKey = null;
+      this.dragOverColumnKey = null;
+      if (!sourceKey || sourceKey === col.key) return;
+      this.updateColumnOrder(reorderColumns(this.columnOrder, sourceKey, col.key));
+    },
+
+    onHeaderDragEnd() {
+      this.dragColumnKey = null;
+      this.dragOverColumnKey = null;
     },
 
     // ── Theme ─────────────────────────────────────────────────────────
@@ -616,6 +857,7 @@ export default {
     // ── Scrolling ─────────────────────────────────────────────────────
 
     handleResize() {
+      this.viewportWidth = window.innerWidth;
       this.loadMoreTopicsIfNearBottom();
     },
 
@@ -652,10 +894,11 @@ export default {
       if (event.key === "Escape") {
         if (this.infoOverlayVisible) this.infoOverlayVisible = false;
         else if (this.merchantSheetVisible) this.closeMerchantSheet();
-        else if (this.menuOpen || this.seenDropdownOpen || this.archivedDropdownOpen) {
+        else if (this.menuOpen || this.seenDropdownOpen || this.archivedDropdownOpen || this.columnsPopoverOpen) {
           this.menuOpen = false;
           this.seenDropdownOpen = false;
           this.archivedDropdownOpen = false;
+          this.columnsPopoverOpen = false;
         } else if (this.selectedTopicId !== null) this.selectedTopicId = null;
         else return;
         event.preventDefault();
@@ -946,6 +1189,7 @@ export default {
       if (this.menuOpen && !event.target.closest(".mobile-menu-wrapper")) this.closeMenu();
       if (this.seenDropdownOpen && !event.target.closest(".seen-dropdown-wrapper")) this.seenDropdownOpen = false;
       if (this.archivedDropdownOpen && !event.target.closest(".archived-dropdown-wrapper")) this.archivedDropdownOpen = false;
+      if (this.columnsPopoverOpen && !event.target.closest(".columns-popover-wrapper")) this.columnsPopoverOpen = false;
       if (this.confirmingUnpinAll && !event.target.closest(".feed-status-bar__action--unpin")) this.confirmingUnpinAll = false;
     },
 
@@ -1115,8 +1359,19 @@ export default {
 
     // ── Settings & merchants ──────────────────────────────────────────
 
-    openSettings() {
+    openSettings(options = {}) {
+      this.settingsFocusToken = Boolean(options?.focusToken);
       this.settingsVisible = true;
+    },
+
+    closeSettings() {
+      this.settingsVisible = false;
+      this.settingsFocusToken = false;
+    },
+
+    clearRejectedToken() {
+      this.updateSyncToken("");
+      this.showNotice("Sync token cleared (local-only mode).");
     },
 
     openMerchantSheetFromSettings() {
@@ -1424,16 +1679,49 @@ export default {
           >
             {{ confirmingUnpinAll ? 'Confirm unpin all' : 'Unpin all' }}
           </button>
-          <span v-if="pinSyncStatus === 'error' && pinSyncError" class="feed-status-bar__error" role="status">{{ pinSyncError }}</span>
+          <span v-if="combinedSyncStatus === 'error' && combinedSyncError" class="feed-status-bar__error-group" role="status">
+            <span class="feed-status-bar__error">{{ combinedSyncError }}</span>
+            <button
+              v-if="isSyncTokenRejected"
+              type="button"
+              class="feed-status-bar__action"
+              @click="openSettings({ focusToken: true })"
+            >
+              Fix in Settings
+            </button>
+            <button
+              v-if="isSyncTokenRejected"
+              type="button"
+              class="feed-status-bar__action"
+              @click="clearRejectedToken"
+            >
+              Clear token
+            </button>
+          </span>
           <span v-if="notice" class="feed-status-bar__notice" role="status">{{ notice }}</span>
-          <select
-            class="feed-status-bar__sort"
-            aria-label="Sort deals"
-            :value="sortMethod"
-            @change="setSortMethod($event.target.value)"
-          >
-            <option v-for="opt in sortOptions" :key="opt.key" :value="opt.key">Sort: {{ opt.label }}</option>
-          </select>
+          <div class="feed-status-bar__controls">
+            <ColumnsPopover
+              :open="columnsPopoverOpen"
+              :columns="columns"
+              :column-order="columnOrder"
+              :column-widths="effectiveColumnWidths"
+              :pinned-columns="pinnedColumns"
+              :viewport-width="viewportWidth"
+              :has-tags="hasAnyTags"
+              @toggle="toggleColumnsPopover"
+              @update-column="updateColumnVisibility"
+              @reorder="updateColumnOrder"
+              @reset="resetTableColumns"
+            />
+            <select
+              class="feed-status-bar__sort"
+              aria-label="Sort deals"
+              :value="sortMethod"
+              @change="setSortMethod($event.target.value)"
+            >
+              <option v-for="opt in sortOptions" :key="opt.key" :value="opt.key">Sort: {{ opt.label }}</option>
+            </select>
+          </div>
         </div>
       </div>
 
@@ -1463,66 +1751,54 @@ export default {
           </div>
           <template v-else>
             <div class="table-scroll" role="region" aria-label="Deal list" tabindex="0">
-              <table class="deal-table">
+              <table class="deal-table" :class="tableClasses" :style="tableStyle">
                 <caption class="sr-only">RedFlagDeals deals</caption>
                 <colgroup>
-                  <col class="deal-table__col-score" />
-                  <col class="deal-table__col-title" />
-                  <col class="deal-table__col-dealer" />
-                  <col v-if="showTagsColumn" class="deal-table__col-tags col-tags" />
-                  <col v-if="columns.votes" class="deal-table__col-votes col-votes" />
-                  <col class="deal-table__col-number" />
-                  <col class="deal-table__col-number col-views" />
-                  <col class="deal-table__col-date col-posted" />
-                  <col class="deal-table__col-date" />
-                  <col v-if="columns.expires" class="deal-table__col-expires col-expires" />
-                  <col class="deal-table__col-status" />
-                  <col class="deal-table__col-age col-age" />
-                  <col class="deal-table__col-links" />
+                  <col
+                    v-for="col in renderedColumns"
+                    :key="col.key"
+                    :class="colClass(col)"
+                    :style="colStyle(col)"
+                  />
                 </colgroup>
                 <thead>
                   <tr>
-                    <th scope="col" :aria-sort="sortAriaSort('score')">
-                      <button type="button" class="table-sort-button" :class="{ active: sortMethod === 'score' }" title="Sort by score" @click="setSortMethod('score')">
-                        Score <span class="table-sort-indicator">{{ sortIndicator('score') }}</span>
+                    <th
+                      v-for="col in renderedColumns"
+                      :key="col.key"
+                      scope="col"
+                      :data-col-key="col.key"
+                      :class="thClass(col)"
+                      :aria-sort="col.sortKey ? sortAriaSort(col.sortKey) : undefined"
+                      :title="col.headerTitle || undefined"
+                      draggable="true"
+                      @dragstart="onHeaderDragStart(col, $event)"
+                      @dragover="onHeaderDragOver(col, $event)"
+                      @drop="onHeaderDrop(col, $event)"
+                      @dragend="onHeaderDragEnd"
+                    >
+                      <button
+                        v-if="col.sortKey"
+                        type="button"
+                        class="table-sort-button"
+                        :class="{ active: sortMethod === col.sortKey }"
+                        :title="col.sortTitle"
+                        @click="setSortMethod(col.sortKey)"
+                      >
+                        {{ col.label }} <span class="table-sort-indicator">{{ sortIndicator(col.sortKey) }}</span>
                       </button>
+                      <span v-else>{{ col.label }}</span>
+                      <span
+                        class="col-resize-handle"
+                        role="separator"
+                        aria-orientation="vertical"
+                        :aria-label="`Resize ${col.label} column`"
+                        title="Drag to resize · double-click to reset"
+                        @pointerdown.stop.prevent="startColumnResize(col, $event)"
+                        @dblclick.stop="resetColumnWidth(col.key)"
+                        @click.stop
+                      ></span>
                     </th>
-                    <th scope="col" :aria-sort="sortAriaSort('title')">
-                      <button type="button" class="table-sort-button" :class="{ active: sortMethod === 'title' }" title="Sort by title" @click="setSortMethod('title')">
-                        Deal <span class="table-sort-indicator">{{ sortIndicator('title') }}</span>
-                      </button>
-                    </th>
-                    <th scope="col" :aria-sort="sortAriaSort('dealer')">
-                      <button type="button" class="table-sort-button" :class="{ active: sortMethod === 'dealer' }" title="Sort by dealer" @click="setSortMethod('dealer')">
-                        Dealer <span class="table-sort-indicator">{{ sortIndicator('dealer') }}</span>
-                      </button>
-                    </th>
-                    <th v-if="showTagsColumn" scope="col" class="col-tags" title="AI-generated categories; click one to filter">Tags</th>
-                    <th v-if="columns.votes" scope="col" class="deal-table__number col-votes" title="Up and down votes">Votes</th>
-                    <th scope="col" class="deal-table__number" :aria-sort="sortAriaSort('replies')">
-                      <button type="button" class="table-sort-button" :class="{ active: sortMethod === 'replies' }" title="Sort by replies" @click="setSortMethod('replies')">
-                        Replies <span class="table-sort-indicator">{{ sortIndicator('replies') }}</span>
-                      </button>
-                    </th>
-                    <th scope="col" class="deal-table__number col-views" :aria-sort="sortAriaSort('views')">
-                      <button type="button" class="table-sort-button" :class="{ active: sortMethod === 'views' }" title="Sort by views" @click="setSortMethod('views')">
-                        Views <span class="table-sort-indicator">{{ sortIndicator('views') }}</span>
-                      </button>
-                    </th>
-                    <th scope="col" class="col-posted" :aria-sort="sortAriaSort('thread_start')">
-                      <button type="button" class="table-sort-button" :class="{ active: sortMethod === 'thread_start' }" title="Sort by thread start" @click="setSortMethod('thread_start')">
-                        Posted <span class="table-sort-indicator">{{ sortIndicator('thread_start') }}</span>
-                      </button>
-                    </th>
-                    <th scope="col" :aria-sort="sortAriaSort('post_time')">
-                      <button type="button" class="table-sort-button" :class="{ active: sortMethod === 'post_time' }" title="Sort by last reply" @click="setSortMethod('post_time')">
-                        Last reply <span class="table-sort-indicator">{{ sortIndicator('post_time') }}</span>
-                      </button>
-                    </th>
-                    <th v-if="columns.expires" scope="col" class="col-expires" title="Offer expiry">Expires</th>
-                    <th scope="col" title="Hot: discussing now · Fresh: ≤24h · Active: ≤7d · Aging: ≤30d · Stale: &gt;30d">Status</th>
-                    <th scope="col" class="col-age" title="Time since original post">Age</th>
-                    <th scope="col" class="deal-table__links">Links</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1543,135 +1819,137 @@ export default {
                     :aria-selected="selectedTopicId === String(topic.topic_id) ? 'true' : undefined"
                     @click.capture="onDealClick(topic, $event)"
                   >
-                    <td class="deal-table__score">
-                      <span
-                        class="score-bubble"
-                        :class="{
-                          positive: topic.score != null && topic.score > 0,
-                          negative: topic.score != null && topic.score < 0,
-                          neutral: topic.score == null || topic.score === 0,
-                        }"
-                      >
-                        <span v-if="topic.score == null">—</span>
-                        <span v-else-if="topic.score > 0">+{{ topic.score }}</span>
-                        <span v-else>{{ topic.score }}</span>
-                      </span>
-                    </td>
-                    <td class="deal-table__title">
-                      <span v-if="isHotDeal(topic)" class="hot-deal-icon" title="Hot deal" aria-label="Hot deal">🔥</span>
-                      <a
-                        :href="threadUrl(topic)"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        class="deal-title"
-                        :title="topic.title"
-                        v-html="highlightText(topic.title)"
-                      ></a>
-                    </td>
-                    <td class="deal-table__dealer">
-                      <button
-                        v-if="topic.Offer?.dealer_name"
-                        type="button"
-                        class="deal-table__dealer-button"
-                        :title="`Filter by ${topic.Offer.dealer_name}`"
-                        @click="filterByDealer(topic.Offer.dealer_name)"
-                        v-html="highlightText(topic.Offer.dealer_name)"
-                      ></button>
-                      <span v-else class="deal-table__muted">—</span>
-                    </td>
-                    <td v-if="showTagsColumn" class="deal-table__tags col-tags">
-                      <button
-                        v-for="tag in visibleTags(topic.tags)"
-                        :key="tag"
-                        type="button"
-                        class="tag-pill"
-                        :class="{ active: isTagActive(tag) }"
-                        :aria-pressed="isTagActive(tag)"
-                        :title="isTagActive(tag) ? `Remove #${tag} filter` : `Filter by #${tag}`"
-                        @click="toggleTagFilter(tag)"
-                      >{{ tag }}</button>
-                    </td>
-                    <td
-                      v-if="columns.votes"
-                      class="deal-table__votes col-votes"
-                      :class="{ 'deal-table__votes--controversial': getVoteBreakdown(topic).isControversial }"
-                      :title="getVoteBreakdown(topic).ratio === null ? 'No votes' : `${getVoteBreakdown(topic).ratio}% upvoted`"
-                    >{{ getVoteBreakdown(topic).label }}</td>
-                    <td class="deal-table__number">{{ formatCount(topic.total_replies) }}</td>
-                    <td class="deal-table__number col-views">{{ formatCount(topic.total_views) }}</td>
-                    <td class="deal-table__date col-posted" :title="topic._pinnedOffFeed ? 'Off feed' : formatDate(topic.post_time)">{{ formatTableDate(topic.post_time) }}</td>
-                    <td class="deal-table__date" :title="topic._pinnedOffFeed ? 'Off feed' : formatDate(topic.last_post_time)">{{ formatTableDate(topic.last_post_time) }}</td>
-                    <td
-                      v-if="columns.expires"
-                      class="deal-table__expires col-expires"
-                      :class="dealExpiry(topic) ? `deal-table__expires--${dealExpiry(topic).urgency}` : ''"
-                      :title="dealExpiry(topic)?.title || 'No expiry listed'"
-                    >{{ dealExpiry(topic)?.label || "—" }}</td>
-                    <td class="deal-table__status" :title="freshnessStatus(topic).description">
-                      <span class="freshness-indicator" :class="`freshness-indicator--${freshnessStatus(topic).key}`">
-                        <span class="material-symbols-outlined freshness-icon" aria-hidden="true">{{ freshnessStatus(topic).icon }}</span>
-                        {{ freshnessStatus(topic).label }}<span v-if="freshnessStatus(topic).detail" class="freshness-detail">{{ freshnessStatus(topic).detail }}</span>
-                      </span>
-                    </td>
-                    <td class="deal-table__age col-age" :title="topic._pinnedOffFeed ? 'Off feed' : `Posted ${formatDate(topic.post_time)}`">{{ formatDealAge(topic.post_time) }}</td>
-                    <td class="deal-table__links">
-                      <div class="deal-table__links-grid">
+                    <template v-for="col in renderedColumns" :key="col.key">
+                      <td v-if="col.key === 'score'" class="deal-table__score">
+                        <span
+                          class="score-bubble"
+                          :class="{
+                            positive: topic.score != null && topic.score > 0,
+                            negative: topic.score != null && topic.score < 0,
+                            neutral: topic.score == null || topic.score === 0,
+                          }"
+                        >
+                          <span v-if="topic.score == null">—</span>
+                          <span v-else-if="topic.score > 0">+{{ topic.score }}</span>
+                          <span v-else>{{ topic.score }}</span>
+                        </span>
+                      </td>
+                      <td v-else-if="col.key === 'title'" class="deal-table__title">
+                        <span v-if="isHotDeal(topic)" class="hot-deal-icon" title="Hot deal" aria-label="Hot deal">🔥</span>
                         <a
                           :href="threadUrl(topic)"
                           target="_blank"
                           rel="noopener noreferrer"
-                          class="table-icon-link"
-                          title="Open thread"
-                          aria-label="Open thread"
-                        >
-                          <span class="material-symbols-outlined" aria-hidden="true">forum</span>
-                        </a>
-                        <a
-                          v-if="safeOfferUrl(topic)"
-                          :href="safeOfferUrl(topic)"
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          class="table-icon-link"
-                          title="Open offer"
-                          aria-label="Open offer"
-                        >
-                          <span class="material-symbols-outlined" aria-hidden="true">open_in_new</span>
-                        </a>
-                        <span v-else class="table-icon-slot" aria-hidden="true"></span>
+                          class="deal-title"
+                          :title="topic.title"
+                          v-html="highlightText(topic.title)"
+                        ></a>
+                      </td>
+                      <td v-else-if="col.key === 'dealer'" class="deal-table__dealer">
                         <button
+                          v-if="topic.Offer?.dealer_name"
                           type="button"
-                          class="table-icon-link table-action-button"
-                          :class="{ 'table-action-button--pinned': isPinned(topic.topic_id) }"
-                          :title="isPinned(topic.topic_id) ? 'Unpin deal' : 'Pin deal'"
-                          :aria-label="isPinned(topic.topic_id) ? 'Unpin deal' : 'Pin deal'"
-                          :aria-pressed="isPinned(topic.topic_id)"
-                          @click.stop="togglePin(topic)"
-                        >
-                          <span class="material-symbols-outlined" aria-hidden="true">push_pin</span>
-                        </button>
+                          class="deal-table__dealer-button"
+                          :title="`Filter by ${topic.Offer.dealer_name}`"
+                          @click="filterByDealer(topic.Offer.dealer_name)"
+                          v-html="highlightText(topic.Offer.dealer_name)"
+                        ></button>
+                        <span v-else class="deal-table__muted">—</span>
+                      </td>
+                      <td v-else-if="col.key === 'tags'" class="deal-table__tags col-tags">
                         <button
+                          v-for="tag in visibleTags(topic.tags)"
+                          :key="tag"
                           type="button"
-                          class="table-icon-link table-action-button"
-                          :class="{ 'table-action-button--tracked': isDealTracked(topic.topic_id) }"
-                          :title="isDealTracked(topic.topic_id) ? 'Edit logged deal' : 'Log or track deal'"
-                          :aria-label="isDealTracked(topic.topic_id) ? 'Edit logged deal' : 'Log or track deal'"
-                          @click.stop="openTrackModal(topic)"
-                        >
-                          <span class="material-symbols-outlined" aria-hidden="true">{{ isDealTracked(topic.topic_id) ? 'bookmark_added' : 'bookmark_add' }}</span>
-                        </button>
-                        <button
-                          type="button"
-                          class="table-icon-link table-action-button"
-                          :class="{ 'table-action-button--archived': isArchived(topic.topic_id) }"
-                          :title="isArchived(topic.topic_id) ? 'Unarchive deal' : 'Archive deal'"
-                          :aria-label="isArchived(topic.topic_id) ? 'Unarchive deal' : 'Archive deal'"
-                          :aria-pressed="isArchived(topic.topic_id)"
-                          @click.stop="toggleArchive(topic)"
-                        >
-                          <span class="material-symbols-outlined" aria-hidden="true">{{ isArchived(topic.topic_id) ? 'unarchive' : 'archive' }}</span>
-                        </button>
-                      </div>
-                    </td>
+                          class="tag-pill"
+                          :class="{ active: isTagActive(tag) }"
+                          :aria-pressed="isTagActive(tag)"
+                          :title="isTagActive(tag) ? `Remove #${tag} filter` : `Filter by #${tag}`"
+                          @click="toggleTagFilter(tag)"
+                        >{{ tag }}</button>
+                      </td>
+                      <td
+                        v-else-if="col.key === 'votes'"
+                        class="deal-table__votes col-votes"
+                        :class="{ 'deal-table__votes--controversial': getVoteBreakdown(topic).isControversial }"
+                        :title="getVoteBreakdown(topic).ratio === null ? 'No votes' : `${getVoteBreakdown(topic).ratio}% upvoted`"
+                      >{{ getVoteBreakdown(topic).label }}</td>
+                      <td v-else-if="col.key === 'replies'" class="deal-table__number">{{ formatCount(topic.total_replies) }}</td>
+                      <td v-else-if="col.key === 'views'" class="deal-table__number col-views">{{ formatCount(topic.total_views) }}</td>
+                      <td v-else-if="col.key === 'posted'" class="deal-table__date col-posted" :title="topic._pinnedOffFeed ? 'Off feed' : formatDate(topic.post_time)">{{ formatTableDate(topic.post_time) }}</td>
+                      <td v-else-if="col.key === 'last_reply'" class="deal-table__date col-last-reply" :title="topic._pinnedOffFeed ? 'Off feed' : formatDate(topic.last_post_time)">{{ formatTableDate(topic.last_post_time) }}</td>
+                      <td
+                        v-else-if="col.key === 'expires'"
+                        class="deal-table__expires col-expires"
+                        :class="dealExpiry(topic) ? `deal-table__expires--${dealExpiry(topic).urgency}` : ''"
+                        :title="dealExpiry(topic)?.title || 'No expiry listed'"
+                      >{{ dealExpiry(topic)?.label || "—" }}</td>
+                      <td v-else-if="col.key === 'status'" class="deal-table__status" :title="freshnessStatus(topic).description">
+                        <span class="freshness-indicator" :class="`freshness-indicator--${freshnessStatus(topic).key}`">
+                          <span class="material-symbols-outlined freshness-icon" aria-hidden="true">{{ freshnessStatus(topic).icon }}</span>
+                          {{ freshnessStatus(topic).label }}<span v-if="freshnessStatus(topic).detail" class="freshness-detail">{{ freshnessStatus(topic).detail }}</span>
+                        </span>
+                      </td>
+                      <td v-else-if="col.key === 'age'" class="deal-table__age col-age" :title="topic._pinnedOffFeed ? 'Off feed' : `Posted ${formatDate(topic.post_time)}`">{{ formatDealAge(topic.post_time) }}</td>
+                      <td v-else-if="col.key === 'links'" class="deal-table__links">
+                        <div class="deal-table__links-grid">
+                          <a
+                            :href="threadUrl(topic)"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            class="table-icon-link"
+                            title="Open thread"
+                            aria-label="Open thread"
+                          >
+                            <span class="material-symbols-outlined" aria-hidden="true">forum</span>
+                          </a>
+                          <a
+                            v-if="safeOfferUrl(topic)"
+                            :href="safeOfferUrl(topic)"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            class="table-icon-link"
+                            title="Open offer"
+                            aria-label="Open offer"
+                          >
+                            <span class="material-symbols-outlined" aria-hidden="true">open_in_new</span>
+                          </a>
+                          <span v-else class="table-icon-slot" aria-hidden="true"></span>
+                          <button
+                            type="button"
+                            class="table-icon-link table-action-button"
+                            :class="{ 'table-action-button--pinned': isPinned(topic.topic_id) }"
+                            :title="isPinned(topic.topic_id) ? 'Unpin deal' : 'Pin deal'"
+                            :aria-label="isPinned(topic.topic_id) ? 'Unpin deal' : 'Pin deal'"
+                            :aria-pressed="isPinned(topic.topic_id)"
+                            @click.stop="togglePin(topic)"
+                          >
+                            <span class="material-symbols-outlined" aria-hidden="true">push_pin</span>
+                          </button>
+                          <button
+                            type="button"
+                            class="table-icon-link table-action-button"
+                            :class="{ 'table-action-button--tracked': isDealTracked(topic.topic_id) }"
+                            :title="isDealTracked(topic.topic_id) ? 'Edit logged deal' : 'Log or track deal'"
+                            :aria-label="isDealTracked(topic.topic_id) ? 'Edit logged deal' : 'Log or track deal'"
+                            @click.stop="openTrackModal(topic)"
+                          >
+                            <span class="material-symbols-outlined" aria-hidden="true">{{ isDealTracked(topic.topic_id) ? 'bookmark_added' : 'bookmark_add' }}</span>
+                          </button>
+                          <button
+                            type="button"
+                            class="table-icon-link table-action-button"
+                            :class="{ 'table-action-button--archived': isArchived(topic.topic_id) }"
+                            :title="isArchived(topic.topic_id) ? 'Unarchive deal' : 'Archive deal'"
+                            :aria-label="isArchived(topic.topic_id) ? 'Unarchive deal' : 'Archive deal'"
+                            :aria-pressed="isArchived(topic.topic_id)"
+                            @click.stop="toggleArchive(topic)"
+                          >
+                            <span class="material-symbols-outlined" aria-hidden="true">{{ isArchived(topic.topic_id) ? 'unarchive' : 'archive' }}</span>
+                          </button>
+                        </div>
+                      </td>
+                    </template>
                   </tr>
                 </tbody>
               </table>
@@ -1847,8 +2125,12 @@ export default {
       :visible="settingsVisible"
       :preferences="prefs"
       :sync-token="syncToken"
+      :sync-status="combinedSyncStatus"
+      :sync-error="combinedSyncError"
       :hidden-merchants-count="prefs.hiddenMerchants.length"
-      @close="settingsVisible = false"
+      :viewport-width="viewportWidth"
+      :focus-token="settingsFocusToken"
+      @close="closeSettings"
       @update:preferences="updatePreferences"
       @update:sync-token="updateSyncToken"
       @open-merchants="openMerchantSheetFromSettings"

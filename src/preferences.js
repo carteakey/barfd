@@ -1,3 +1,12 @@
+import {
+  DEFAULT_COLUMN_ORDER,
+  DEFAULT_COLUMNS,
+  HIDEABLE_COLUMN_KEYS,
+  normalizeColumnOrder,
+  normalizeColumnWidths,
+  normalizePinnedColumns,
+} from "./tableColumns.js";
+
 /** JSON blob kept in sync with legacy keys for backwards compatibility and tests. */
 export const UI_PREFS_STORAGE_KEY = "rfd-fyi-ui";
 
@@ -8,7 +17,10 @@ export const DEFAULT_UI_PREFERENCES = {
   hideBadDeals: false,
   hiddenMerchants: [],
   layoutWidth: "fluid",
-  columns: { expires: true, tags: true, votes: true },
+  columns: { ...DEFAULT_COLUMNS },
+  columnOrder: [...DEFAULT_COLUMN_ORDER],
+  columnWidths: {},
+  pinnedColumns: [],
   showMcpInHeader: false,
   archiveOnTrack: true,
   syncToken: "",
@@ -22,7 +34,7 @@ export const SYNC_TOKEN_STORAGE_KEY = "barfd-sync-token";
 
 export const LAYOUT_WIDTHS = ["compact", "wide", "fluid"];
 
-export const OPTIONAL_COLUMN_KEYS = ["expires", "tags", "votes"];
+export const OPTIONAL_COLUMN_KEYS = HIDEABLE_COLUMN_KEYS;
 
 export const SORT_METHOD_KEYS = [
   "title",
@@ -34,6 +46,53 @@ export const SORT_METHOD_KEYS = [
   "replies",
   "views",
 ];
+
+function stripMatchingQuotes(value) {
+  let out = value;
+  const pairs = [
+    ["\"", "\""],
+    ["'", "'"],
+    ["\u201c", "\u201d"],
+    ["\u2018", "\u2019"],
+  ];
+  let changed = true;
+  while (changed && out.length >= 2) {
+    changed = false;
+    for (const [open, close] of pairs) {
+      if (out.startsWith(open) && out.endsWith(close)) {
+        out = out.slice(open.length, -close.length).trim();
+        changed = true;
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Cleans up a user-pasted personal sync token so accidental header prefixes
+ * (`Authorization: Bearer ...`, `Bearer ...`), surrounding quotes, zero-width
+ * characters, or newlines don't cause 401 rejections.
+ */
+export function normalizeSyncToken(token) {
+  if (typeof token !== "string") return "";
+  // Remove invisible control / zero-width chars that iOS/iPadOS paste can carry.
+  let cleaned = Array.from(token)
+    .filter((ch) => {
+      const code = ch.charCodeAt(0);
+      return code >= 0x20 && code !== 0x7f;
+    })
+    .join("")
+    .replace(/[\u200B-\u200D\uFEFF]/g, "")
+    .trim();
+  cleaned = stripMatchingQuotes(cleaned);
+  cleaned = cleaned.replace(/^authorization\s*:\s*/i, "").trim();
+  cleaned = stripMatchingQuotes(cleaned);
+  while (/^bearer(?:\s+|$)/i.test(cleaned)) {
+    cleaned = cleaned.replace(/^bearer\s*/i, "").trim();
+    cleaned = stripMatchingQuotes(cleaned);
+  }
+  return cleaned;
+}
 
 function normalizeFromPartial(partial) {
   const p = partial || {};
@@ -67,16 +126,19 @@ function normalizeFromPartial(partial) {
     : DEFAULT_UI_PREFERENCES.layoutWidth;
   const columns = {};
   for (const key of OPTIONAL_COLUMN_KEYS) {
-    const value = p.columns && typeof p.columns === "object" ? p.columns[key] : undefined;
+    const value = p.columns && typeof p.columns === "object" && !Array.isArray(p.columns) ? p.columns[key] : undefined;
     columns[key] = typeof value === "boolean" ? value : DEFAULT_UI_PREFERENCES.columns[key];
   }
+  const columnOrder = normalizeColumnOrder(p.columnOrder);
+  const columnWidths = normalizeColumnWidths(p.columnWidths);
+  const pinnedColumns = normalizePinnedColumns(p.pinnedColumns).filter((key) => columns[key] !== false);
   const showMcpInHeader = typeof p.showMcpInHeader === "boolean"
     ? p.showMcpInHeader
     : DEFAULT_UI_PREFERENCES.showMcpInHeader;
   const archiveOnTrack = typeof p.archiveOnTrack === "boolean"
     ? p.archiveOnTrack
     : DEFAULT_UI_PREFERENCES.archiveOnTrack;
-  const syncToken = typeof p.syncToken === "string" ? p.syncToken.trim() : "";
+  const syncToken = normalizeSyncToken(p.syncToken);
   return {
     sortMethod,
     theme,
@@ -85,6 +147,9 @@ function normalizeFromPartial(partial) {
     hiddenMerchants,
     layoutWidth,
     columns,
+    columnOrder,
+    columnWidths,
+    pinnedColumns,
     showMcpInHeader,
     archiveOnTrack,
     syncToken,
@@ -93,15 +158,15 @@ function normalizeFromPartial(partial) {
 
 export function loadSyncToken(storage = localStorage) {
   try {
-    return (storage.getItem(SYNC_TOKEN_STORAGE_KEY) || "").trim();
+    return normalizeSyncToken(storage.getItem(SYNC_TOKEN_STORAGE_KEY) || "");
   } catch {
     return "";
   }
 }
 
-/** Stores the token, or removes the key when it is empty. */
+/** Stores the normalized token, or removes the key when it is empty. */
 export function persistSyncToken(token, storage = localStorage) {
-  const value = typeof token === "string" ? token.trim() : "";
+  const value = normalizeSyncToken(token);
   if (value) storage.setItem(SYNC_TOKEN_STORAGE_KEY, value);
   else storage.removeItem(SYNC_TOKEN_STORAGE_KEY);
 }

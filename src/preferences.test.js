@@ -6,13 +6,18 @@ import {
   UI_PREFS_STORAGE_KEY,
   loadSyncToken,
   loadUiPreferences,
+  normalizeSyncToken,
   persistSyncToken,
   persistUiPreferences,
 } from "./preferences.js";
+import { DEFAULT_COLUMN_ORDER, DEFAULT_COLUMNS } from "./tableColumns.js";
 
 const NEW_DEFAULTS = {
   layoutWidth: "fluid",
-  columns: { expires: true, tags: true, votes: true },
+  columns: { ...DEFAULT_COLUMNS },
+  columnOrder: [...DEFAULT_COLUMN_ORDER],
+  columnWidths: {},
+  pinnedColumns: [],
   showMcpInHeader: false,
   archiveOnTrack: true,
 };
@@ -197,7 +202,7 @@ describe("loadUiPreferences / persistUiPreferences", () => {
 
     const prefs = loadUiPreferences();
     expect(prefs.layoutWidth).toBe("fluid");
-    expect(prefs.columns).toEqual({ expires: true, tags: false, votes: true });
+    expect(prefs.columns).toEqual({ ...DEFAULT_COLUMNS, tags: false });
     expect(prefs.showMcpInHeader).toBe(false);
   });
 
@@ -236,5 +241,37 @@ describe("loadUiPreferences / persistUiPreferences", () => {
   it("persists archiveOnTrack and buzzing sort", () => {
     persistUiPreferences({ ...DEFAULT_UI_PREFERENCES, sortMethod: "buzzing", archiveOnTrack: false });
     expect(loadUiPreferences()).toMatchObject({ sortMethod: "buzzing", archiveOnTrack: false });
+  });
+
+  it("persists and normalizes columnOrder, columnWidths, and pinnedColumns", () => {
+    persistUiPreferences({
+      ...DEFAULT_UI_PREFERENCES,
+      columns: { ...DEFAULT_COLUMNS, views: false },
+      columnOrder: ["title", "score", "unknown", "title"],
+      columnWidths: { title: 9999, dealer: 12, score: 74.6, bogus: 100 },
+      pinnedColumns: ["views", "posted", "title", "posted"],
+    });
+
+    const loaded = loadUiPreferences();
+    expect(loaded.columnOrder.slice(0, 3)).toEqual(["title", "score", "dealer"]);
+    expect(loaded.columnOrder).toHaveLength(DEFAULT_COLUMN_ORDER.length);
+    expect(loaded.columnWidths).toEqual({ title: 1400, dealer: 76, score: 75 });
+    // Disabled column `views` and non-responsive `title` are dropped from pinnedColumns.
+    expect(loaded.pinnedColumns).toEqual(["posted"]);
+  });
+
+  it("normalizes sync tokens with Bearer/Authorization prefixes, quotes, and invisible chars", () => {
+    expect(normalizeSyncToken("  secret-token \n")).toBe("secret-token");
+    expect(normalizeSyncToken("Bearer secret-token")).toBe("secret-token");
+    expect(normalizeSyncToken("Authorization: Bearer secret-token")).toBe("secret-token");
+    expect(normalizeSyncToken("\"Bearer secret-token\"")).toBe("secret-token");
+    expect(normalizeSyncToken("Bearer Bearer 'secret-token'")).toBe("secret-token");
+    expect(normalizeSyncToken("\u200B\u201csecret-token\u201d\uFEFF")).toBe("secret-token");
+    expect(normalizeSyncToken("Bearer   ")).toBe("");
+
+    memory.setItem(SYNC_TOKEN_STORAGE_KEY, "Authorization: Bearer legacy-token\n");
+    expect(loadSyncToken()).toBe("legacy-token");
+    persistSyncToken("Bearer clean-me");
+    expect(memory.getItem(SYNC_TOKEN_STORAGE_KEY)).toBe("clean-me");
   });
 });

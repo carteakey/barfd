@@ -215,6 +215,13 @@ describe("MCP HTTP transport", () => {
     expect(body.tools).toEqual(ALL_TOOLS.map((tool) => tool.name));
   });
 
+  it("ignores accidental leading/trailing whitespace on MCP_AUTH_TOKEN", async () => {
+    const { env } = makeEnv({ MCP_AUTH_TOKEN: ` ${TOKEN}\n` });
+    const request = new Request("https://barfd.example/mcp", { headers: { authorization: `Bearer ${TOKEN}` } });
+    const body = await (await onRequestGet({ request, env })).json();
+    expect(body.authenticated).toBe(true);
+  });
+
   it("reports personal tools as unconfigured without MCP_AUTH_TOKEN", async () => {
     const { env } = makeEnv();
     const request = new Request("https://barfd.example/mcp", { headers: { authorization: "Bearer anything" } });

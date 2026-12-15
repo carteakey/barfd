@@ -1,4 +1,14 @@
 <script>
+import { normalizeSyncToken } from "../preferences.js";
+import {
+  DEFAULT_COLUMN_ORDER,
+  DEFAULT_COLUMNS,
+  TABLE_COLUMN_MAP,
+  isColumnAutoHidden,
+  normalizeColumnOrder,
+  reorderColumns,
+} from "../tableColumns.js";
+
 const SNIPPET_TABS = [
   { key: "claude", label: "Claude Code" },
   { key: "codex", label: "Codex" },
@@ -10,12 +20,6 @@ const LAYOUT_OPTIONS = [
   { value: "compact", label: "Compact", hint: "1200px" },
   { value: "wide", label: "Wide", hint: "1600px" },
   { value: "fluid", label: "Fluid", hint: "Full" },
-];
-
-const COLUMN_OPTIONS = [
-  { key: "expires", label: "Expires" },
-  { key: "tags", label: "Tags (AI enrichment)" },
-  { key: "votes", label: "Vote breakdown" },
 ];
 
 const SERVER_NAME = "barfd";
@@ -52,7 +56,11 @@ export default {
     visible: { type: Boolean, required: true },
     preferences: { type: Object, default: () => ({}) },
     syncToken: { type: String, default: "" },
+    syncStatus: { type: String, default: "local" },
+    syncError: { type: String, default: "" },
     hiddenMerchantsCount: { type: Number, default: 0 },
+    viewportWidth: { type: Number, default: 1680 },
+    focusToken: { type: Boolean, default: false },
   },
 
   emits: [
@@ -68,15 +76,17 @@ export default {
     return {
       snippetTabs: SNIPPET_TABS,
       layoutOptions: LAYOUT_OPTIONS,
-      columnOptions: COLUMN_OPTIONS,
       snippetTab: "claude",
       includeToken: true,
       showToken: false,
       tokenDraft: this.syncToken,
+      tokenDirty: false,
       copied: "",
       copiedTimer: null,
       test: { state: "idle", message: "", tools: [] },
       pointerDownOutside: false,
+      dragColumnKey: null,
+      dragOverColumnKey: null,
     };
   },
 
@@ -86,7 +96,7 @@ export default {
       return `${origin}/mcp`;
     },
     token() {
-      return this.tokenDraft.trim();
+      return normalizeSyncToken(this.tokenDraft);
     },
     snippetUsesToken() {
       return Boolean(this.token) && this.includeToken;
@@ -124,7 +134,34 @@ export default {
       return this.preferences?.layoutWidth || "fluid";
     },
     columns() {
-      return { expires: true, tags: true, votes: true, ...this.preferences?.columns };
+      return { ...DEFAULT_COLUMNS, ...this.preferences?.columns };
+    },
+    columnOrder() {
+      return normalizeColumnOrder(this.preferences?.columnOrder);
+    },
+    pinnedColumns() {
+      return Array.isArray(this.preferences?.pinnedColumns) ? this.preferences.pinnedColumns : [];
+    },
+    orderedColumnOptions() {
+      return this.columnOrder.map((key) => {
+        const col = TABLE_COLUMN_MAP[key];
+        const enabled = !col.hideable || this.columns[key] !== false;
+        const autoHidden = col.hideable && enabled && isColumnAutoHidden(key, this.viewportWidth, this.pinnedColumns);
+        return {
+          ...col,
+          displayLabel: col.settingsLabel || col.label,
+          enabled,
+          autoHidden,
+          checked: !col.hideable || (enabled && !autoHidden),
+        };
+      });
+    },
+    hasCustomColumns() {
+      const orderChanged = this.columnOrder.some((key, i) => key !== DEFAULT_COLUMN_ORDER[i]);
+      const visibilityChanged = Object.keys(DEFAULT_COLUMNS).some((key) => this.columns[key] === false);
+      const widthsChanged = Object.keys(this.preferences?.columnWidths || {}).length > 0;
+      const pinnedChanged = this.pinnedColumns.length > 0;
+      return orderChanged || visibilityChanged || widthsChanged || pinnedChanged;
     },
   },
 
@@ -138,6 +175,7 @@ export default {
     },
     syncToken(value) {
       this.tokenDraft = value;
+      this.tokenDirty = false;
     },
   },
 
@@ -155,15 +193,22 @@ export default {
       const dialog = this.$refs.dialogEl;
       if (!dialog || dialog.open) return;
       this.tokenDraft = this.syncToken;
+      this.tokenDirty = false;
       this.showToken = false;
       this.test = { state: "idle", message: "", tools: [] };
       dialog.showModal();
       this.attachLightDismissFallback();
+      if (this.focusToken) {
+        this.$nextTick(() => {
+          this.$refs.tokenInput?.focus?.();
+          this.$refs.tokenInput?.scrollIntoView?.({ block: "center" });
+        });
+      }
     },
 
     onDialogClose() {
       this.detachLightDismissFallback();
-      this.commitToken();
+      if (this.tokenDirty) this.commitToken();
       if (this.visible) this.$emit("close");
     },
 
@@ -212,16 +257,85 @@ export default {
       return idle;
     },
 
+    onTokenInput() {
+      this.tokenDirty = true;
+    },
+
     commitToken() {
-      if (this.token !== this.syncToken.trim()) this.$emit("update:syncToken", this.token);
+      const cleaned = this.token;
+      this.tokenDraft = cleaned;
+      this.tokenDirty = false;
+      if (cleaned !== normalizeSyncToken(this.syncToken)) {
+        this.$emit("update:syncToken", cleaned);
+      }
+    },
+
+    clearToken() {
+      this.tokenDraft = "";
+      this.tokenDirty = false;
+      this.test = { state: "idle", message: "", tools: [] };
+      this.$emit("update:syncToken", "");
     },
 
     updatePreference(patch) {
       this.$emit("update:preferences", { ...this.preferences, ...patch });
     },
 
-    setColumn(key, enabled) {
-      this.updatePreference({ columns: { ...this.columns, [key]: enabled } });
+    setColumn(option, enabled) {
+      if (!option.hideable) return;
+      const nextColumns = { ...this.columns, [option.key]: enabled };
+      let nextPinned = this.pinnedColumns.filter((k) => k !== option.key);
+      if (enabled && option.responsiveMaxWidth != null && this.viewportWidth <= option.responsiveMaxWidth) {
+        nextPinned = [...nextPinned, option.key];
+      }
+      this.updatePreference({ columns: nextColumns, pinnedColumns: nextPinned });
+    },
+
+    moveColumn(key, delta) {
+      const order = [...this.columnOrder];
+      const index = order.indexOf(key);
+      const target = index + delta;
+      if (index === -1 || target < 0 || target >= order.length) return;
+      const [moved] = order.splice(index, 1);
+      order.splice(target, 0, moved);
+      this.updatePreference({ columnOrder: order });
+    },
+
+    onColumnDragStart(key, event) {
+      this.dragColumnKey = key;
+      if (event.dataTransfer) {
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("text/plain", key);
+      }
+    },
+
+    onColumnDragOver(key, event) {
+      if (!this.dragColumnKey || this.dragColumnKey === key) return;
+      event.preventDefault();
+      this.dragOverColumnKey = key;
+    },
+
+    onColumnDrop(targetKey, event) {
+      event.preventDefault();
+      const sourceKey = this.dragColumnKey || event.dataTransfer?.getData("text/plain");
+      this.dragColumnKey = null;
+      this.dragOverColumnKey = null;
+      if (!sourceKey || sourceKey === targetKey) return;
+      this.updatePreference({ columnOrder: reorderColumns(this.columnOrder, sourceKey, targetKey) });
+    },
+
+    onColumnDragEnd() {
+      this.dragColumnKey = null;
+      this.dragOverColumnKey = null;
+    },
+
+    resetColumns() {
+      this.updatePreference({
+        columns: { ...DEFAULT_COLUMNS },
+        columnOrder: [...DEFAULT_COLUMN_ORDER],
+        columnWidths: {},
+        pinnedColumns: [],
+      });
     },
 
     async testEndpoint() {
@@ -255,6 +369,48 @@ export default {
           return;
         }
         const tools = (body.result?.tools || []).map((tool) => tool.name).filter(Boolean);
+
+        // When a personal token is supplied, verify via GET /mcp discovery whether it was accepted,
+        // because POST tools/list returns HTTP 200 with public tools even for a wrong token.
+        if (this.token) {
+          try {
+            const discoveryResponse = await fetch(this.mcpUrl, {
+              method: "GET",
+              headers: { Accept: "application/json", Authorization: `Bearer ${this.token}` },
+              cache: "no-store",
+            });
+            if (discoveryResponse.ok) {
+              const info = await discoveryResponse.json().catch(() => null);
+              if (info && typeof info.authenticated === "boolean") {
+                if (info.personalToolsConfigured === false) {
+                  this.test = {
+                    state: "warn",
+                    message: "Connected, but this server has no MCP_AUTH_TOKEN configured (sync is off).",
+                    tools,
+                  };
+                  return;
+                }
+                if (!info.authenticated) {
+                  this.test = {
+                    state: "warn",
+                    message: "Endpoint is up, but the personal token was rejected.",
+                    tools,
+                  };
+                  return;
+                }
+                this.test = {
+                  state: "ok",
+                  message: `Connected · token accepted · ${tools.length} tool${tools.length === 1 ? "" : "s"} available.`,
+                  tools,
+                };
+                return;
+              }
+            }
+          } catch {
+            // Fall through to the POST tools/list summary.
+          }
+        }
+
         this.test = tools.length
           ? { state: "ok", message: `Connected · ${tools.length} tool${tools.length === 1 ? "" : "s"} available.`, tools }
           : { state: "warn", message: "Connected, but the server listed no tools.", tools: [] };
@@ -349,11 +505,21 @@ export default {
           <span class="field__label">Personal token (optional)</span>
           <span class="token-row">
             <input
+              ref="tokenInput"
               v-model="tokenDraft"
-              :type="showToken ? 'text' : 'password'"
+              type="text"
+              name="barfd-sync-token"
+              :class="{ 'token-input--masked': !showToken }"
               autocomplete="off"
+              autocorrect="off"
+              autocapitalize="off"
               spellcheck="false"
+              data-1p-ignore="true"
+              data-lpignore="true"
+              data-bwignore="true"
+              data-form-type="other"
               placeholder="Paste your sync token"
+              @input="onTokenInput"
               @change="commitToken"
               @keydown.enter.prevent="commitToken"
             />
@@ -366,6 +532,18 @@ export default {
             >
               <span class="material-symbols-outlined" aria-hidden="true">{{ showToken ? "visibility_off" : "visibility" }}</span>
             </button>
+            <button
+              v-if="tokenDraft || syncToken"
+              type="button"
+              class="btn btn--small"
+              aria-label="Clear sync token"
+              @click="clearToken"
+            >
+              Clear
+            </button>
+          </span>
+          <span v-if="syncStatus === 'error' && syncError" class="token-error" role="status">
+            <span>{{ syncError }} Paste the raw <code>MCP_AUTH_TOKEN</code> value, or clear it to use local-only mode.</span>
           </span>
           <span class="field__hint">
             Unlocks KV-synced monitors, pinned deals, and deal-tracker sync across your devices. Stored only in
@@ -402,15 +580,64 @@ export default {
         </div>
 
         <fieldset class="field">
-          <legend class="field__label">Wide-desktop columns</legend>
-          <label v-for="option in columnOptions" :key="option.key" class="check">
-            <input
-              type="checkbox"
-              :checked="columns[option.key]"
-              @change="setColumn(option.key, $event.target.checked)"
-            />
-            {{ option.label }}
-          </label>
+          <div class="field__header">
+            <legend class="field__label">Table columns (check to show, drag or use arrows to reorder)</legend>
+            <button v-if="hasCustomColumns" type="button" class="btn btn--small" @click="resetColumns">
+              Reset columns
+            </button>
+          </div>
+          <ul class="column-order-list">
+            <li
+              v-for="(option, index) in orderedColumnOptions"
+              :key="option.key"
+              class="column-order-item"
+              :class="{
+                'column-order-item--dragging': dragColumnKey === option.key,
+                'column-order-item--drag-over': dragOverColumnKey === option.key,
+              }"
+              draggable="true"
+              @dragstart="onColumnDragStart(option.key, $event)"
+              @dragover="onColumnDragOver(option.key, $event)"
+              @drop="onColumnDrop(option.key, $event)"
+              @dragend="onColumnDragEnd"
+            >
+              <span class="column-order-item__grip material-symbols-outlined" aria-hidden="true">drag_indicator</span>
+              <label class="check column-order-item__check">
+                <input
+                  type="checkbox"
+                  :checked="option.checked"
+                  :disabled="!option.hideable"
+                  @change="setColumn(option, $event.target.checked)"
+                />
+                <span>{{ option.displayLabel }}</span>
+                <span v-if="!option.hideable" class="column-order-item__tag">Required</span>
+                <span v-else-if="option.autoHidden" class="column-order-item__tag">Auto-hidden at this width</span>
+              </label>
+              <div class="column-order-item__arrows">
+                <button
+                  type="button"
+                  class="icon-btn icon-btn--tiny"
+                  :aria-label="`Move ${option.label} up`"
+                  :disabled="index === 0"
+                  @click="moveColumn(option.key, -1)"
+                >
+                  <span class="material-symbols-outlined" aria-hidden="true">arrow_upward</span>
+                </button>
+                <button
+                  type="button"
+                  class="icon-btn icon-btn--tiny"
+                  :aria-label="`Move ${option.label} down`"
+                  :disabled="index === orderedColumnOptions.length - 1"
+                  @click="moveColumn(option.key, 1)"
+                >
+                  <span class="material-symbols-outlined" aria-hidden="true">arrow_downward</span>
+                </button>
+              </div>
+            </li>
+          </ul>
+          <span class="field__hint">
+            Tip: drag the right edge of any table header to resize columns (double-click to reset).
+          </span>
         </fieldset>
 
         <label class="check">
@@ -552,6 +779,20 @@ export default {
 .icon-btn:focus-visible {
   background: var(--bg-primary);
   color: var(--text-primary);
+}
+
+.icon-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.icon-btn--tiny {
+  width: 26px;
+  height: 26px;
+}
+
+.icon-btn--tiny .material-symbols-outlined {
+  font-size: 16px;
 }
 
 .btn {
@@ -757,6 +998,14 @@ export default {
   border: none;
 }
 
+.field__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .field__label {
   padding: 0;
   font-size: 0.75rem;
@@ -789,9 +1038,74 @@ export default {
   font-size: 0.8125rem;
 }
 
+.token-input--masked {
+  -webkit-text-security: disc;
+}
+
 .token-row input:focus-visible {
   outline: 2px solid var(--accent-ring);
   background: var(--bg-input-focus);
+}
+
+.token-error {
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--danger-subtle);
+  color: var(--danger);
+  font-size: 0.75rem;
+  line-height: 1.4;
+}
+
+.column-order-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.column-order-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 1px solid var(--border-color-light);
+  border-radius: 8px;
+  background: var(--bg-primary);
+}
+
+.column-order-item--dragging {
+  opacity: 0.45;
+}
+
+.column-order-item--drag-over {
+  border-color: var(--accent);
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+
+.column-order-item__grip {
+  font-size: 18px;
+  color: var(--text-secondary);
+  cursor: grab;
+  user-select: none;
+}
+
+.column-order-item__check {
+  flex: 1;
+  min-width: 0;
+}
+
+.column-order-item__tag {
+  font-size: 0.6875rem;
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.column-order-item__arrows {
+  display: flex;
+  align-items: center;
+  gap: 2px;
 }
 
 .actions-row {

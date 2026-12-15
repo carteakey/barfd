@@ -321,8 +321,14 @@ kbd {
   white-space: nowrap;
 }
 
-.feed-status-bar__sort {
+.feed-status-bar__controls {
   margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.feed-status-bar__sort {
   min-height: var(--target-size);
   padding: 2px 6px;
   border: 1px solid var(--border-color-light);
@@ -374,6 +380,13 @@ kbd {
   background-color: color-mix(in srgb, var(--freshness-hot) 16%, var(--bg-input));
   border-color: var(--freshness-hot);
   color: var(--freshness-hot);
+}
+
+.feed-status-bar__error-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }
 
 .feed-status-bar__error {
@@ -744,7 +757,7 @@ kbd {
 
 .deal-table {
   width: 100%;
-  min-width: 760px;
+  min-width: 680px;
   border-collapse: collapse;
   table-layout: fixed;
   color: var(--text-primary);
@@ -752,23 +765,29 @@ kbd {
   font-variant-numeric: tabular-nums;
 }
 
-.deal-table__col-score { width: 58px; }
+.deal-table--resizing,
+.deal-table--resizing * {
+  user-select: none;
+  cursor: col-resize !important;
+}
+
+.deal-table__col-score { width: 56px; }
 .deal-table__col-title { width: auto; }
-.deal-table__col-dealer { width: 150px; }
-.deal-table__col-number { width: 72px; }
-.deal-table__col-date { width: 112px; }
-.deal-table__col-status { width: 96px; }
-.deal-table__col-age { width: 64px; }
-.deal-table__col-links { width: 152px; }
-.deal-table__col-expires { width: 82px; }
+.deal-table__col-dealer { width: 124px; }
+.deal-table__col-number { width: 66px; }
+.deal-table__col-date { width: 104px; }
+.deal-table__col-status { width: 92px; }
+.deal-table__col-age { width: 58px; }
+.deal-table__col-links { width: 148px; }
+.deal-table__col-expires { width: 80px; }
 .deal-table__col-tags { width: 130px; }
-.deal-table__col-votes { width: 88px; }
+.deal-table__col-votes { width: 86px; }
 
 .deal-table th {
   position: sticky;
   top: 0;
   z-index: 1;
-  padding: 5px 7px;
+  padding: 5px 10px 5px 7px;
   border-bottom: 2px solid var(--border-color-light);
   background-color: var(--bg-input);
   color: var(--text-secondary);
@@ -778,6 +797,69 @@ kbd {
   text-align: left;
   text-transform: uppercase;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.deal-table th[draggable="true"] {
+  cursor: grab;
+}
+
+.deal-table th.deal-table__th--dragging {
+  opacity: 0.45;
+  cursor: grabbing;
+}
+
+.deal-table th.deal-table__th--drag-over {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.deal-table th.deal-table__th--resizing {
+  background-color: var(--control-active-bg);
+}
+
+.col-resize-handle {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 12px;
+  cursor: col-resize;
+  touch-action: none;
+  z-index: 2;
+}
+
+.col-resize-handle::after {
+  content: "";
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  right: 2px;
+  width: 2px;
+  border-radius: 1px;
+  background-color: transparent;
+  transition: background-color 0.12s ease;
+}
+
+.deal-table th:hover .col-resize-handle::after,
+.col-resize-handle:hover::after,
+.deal-table th.deal-table__th--resizing .col-resize-handle::after {
+  background-color: var(--border-color-hover);
+}
+
+.col-resize-handle:hover::after,
+.deal-table th.deal-table__th--resizing .col-resize-handle::after {
+  background-color: var(--accent);
+}
+
+@media (pointer: coarse) {
+  .col-resize-handle {
+    width: 20px;
+  }
+
+  .col-resize-handle::after {
+    background-color: color-mix(in srgb, var(--border-color-light) 70%, transparent);
+  }
 }
 
 .deal-table td {
@@ -978,9 +1060,9 @@ kbd {
   font-weight: 600;
 }
 
-/* Progressive columns: drop the least important ones as the viewport narrows,
-   so the table never needs to scroll sideways on a laptop. Each class goes on
-   the <col>, the <th>, and every <td> of that column. */
+/* Progressive columns: drop lower-priority columns as the viewport narrows
+   (especially iPad portrait & landscape), keeping the Deal title column wide.
+   Users can override any column via the Columns menu or Settings (--pin-*). */
 @media (max-width: 1639.98px) {
   .deal-table:not(.deal-table--pin-votes) .col-votes {
     display: none;
@@ -994,15 +1076,27 @@ kbd {
 }
 
 @media (max-width: 1279.98px) {
-  .deal-table:not(.deal-table--pin-expires) .col-expires {
+  .deal-table:not(.deal-table--pin-expires) .col-expires,
+  .deal-table:not(.deal-table--pin-posted) .col-posted,
+  .deal-table:not(.deal-table--pin-views) .col-views,
+  .deal-table:not(.deal-table--pin-age) .col-age {
     display: none;
   }
 }
 
-@media (max-width: 1119.98px) {
-  .deal-table .col-posted,
-  .deal-table .col-views,
-  .deal-table .col-age {
+@media (max-width: 1024px) {
+  .container,
+  .container.layout-fluid {
+    padding-inline: 10px;
+  }
+
+  .deal-table td {
+    padding: 5px 6px;
+  }
+}
+
+@media (max-width: 959.98px) {
+  .deal-table:not(.deal-table--pin-last-reply) .col-last-reply {
     display: none;
   }
 }

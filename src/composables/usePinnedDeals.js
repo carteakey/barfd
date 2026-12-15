@@ -14,7 +14,7 @@
 
 import { computed, ref } from "vue";
 
-import { loadSyncToken } from "../preferences.js";
+import { loadSyncToken, normalizeSyncToken } from "../preferences.js";
 
 export const PINNED_DEALS_STORAGE_KEY = "barfd-pinned-deals-v1";
 /** Topic IDs unpinned locally but not yet confirmed removed on the server. */
@@ -304,7 +304,8 @@ async function describeFailure(response) {
   return `Pin sync failed (HTTP ${response.status})${detail}.`;
 }
 
-async function runSync(token) {
+async function runSync(rawToken) {
+  const token = normalizeSyncToken(rawToken);
   if (!token) {
     pinSyncStatus.value = "local";
     pinSyncError.value = "";
